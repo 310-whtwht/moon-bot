@@ -260,6 +260,46 @@ func TestEveryJudgedBarIsLogged(t *testing.T) {
 	assert.Equal(t, "150", h.store.bars[2].Close.String())
 }
 
+// The latency breakdown (Phase A / A2) is recorded on each bar decision:
+// poll start and bar fetch on every judged bar, order send / ack / fill only
+// when the decision actually sent an order.
+func TestBarDecisionRecordsLatencyTimestamps(t *testing.T) {
+	h := newHarness(t, Config{})
+	setScript(0, map[int]strategy.Signal{11: long(149)})
+
+	h.poll(10) // warmup
+	h.poll(11) // bar 10 closed: HOLD
+	h.poll(12) // bar 11 closed: entry, filled by the paper broker
+
+	require.Len(t, h.store.bars, 2)
+	hold, entry := h.store.bars[0], h.store.bars[1]
+
+	// The fake clock stands still inside a poll, 5s after the bar close.
+	holdPoll := t0.Add(11*time.Hour + 5*time.Second)
+	require.NotNil(t, hold.PollStartedAt)
+	assert.Equal(t, holdPoll, *hold.PollStartedAt)
+	require.NotNil(t, hold.BarsFetchedAt)
+	assert.Equal(t, holdPoll, *hold.BarsFetchedAt)
+	assert.Nil(t, hold.OrderSentAt, "no signal, no order")
+	assert.Nil(t, hold.AckAt)
+	assert.Nil(t, hold.FilledAt)
+
+	entryPoll := t0.Add(12*time.Hour + 5*time.Second)
+	for name, ts := range map[string]*time.Time{
+		"poll_started_at": entry.PollStartedAt,
+		"bars_fetched_at": entry.BarsFetchedAt,
+		"order_sent_at":   entry.OrderSentAt,
+		"ack_at":          entry.AckAt,
+		"filled_at":       entry.FilledAt,
+	} {
+		require.NotNil(t, ts, name)
+		assert.Equal(t, entryPoll, *ts, name)
+	}
+	assert.Equal(t, entryPoll, entry.DecidedAt)
+	// Bar 11 closed at t0+12h; the poll that acted on it started 5s later.
+	assert.Equal(t, 5*time.Second, entry.PollStartedAt.Sub(entry.BarTime.Add(time.Hour)))
+}
+
 func TestTwoDeploymentsTradeSideBySide(t *testing.T) {
 	second := dep()
 	second.ID, second.Name, second.Symbol = "dep-00000002", "test gbp", "GBP_JPY"

@@ -159,6 +159,18 @@ type BarDecision struct {
 	// "rejected: ...". Empty when there was no signal.
 	Result    string
 	DecidedAt time.Time
+	// Latency breakdown (Phase A / A2): when this poll started, when the
+	// closed bars were fetched, and when the order this decision caused was
+	// sent, acknowledged and filled. Nil when that step did not happen (no
+	// signal, or the order was never sent). FilledAt is the broker-reported
+	// execution time. Together with BarTime (+ timeframe) and DecidedAt these
+	// split the bar-close-to-fill delay into its segments; recording only,
+	// they never influence trading.
+	PollStartedAt *time.Time
+	BarsFetchedAt *time.Time
+	OrderSentAt   *time.Time
+	AckAt         *time.Time
+	FilledAt      *time.Time
 }
 
 // BarRecorder is optionally implemented by a Store to keep bar decisions for
