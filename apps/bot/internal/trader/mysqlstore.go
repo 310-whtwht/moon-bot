@@ -179,6 +179,14 @@ func nullable(s string) any {
 	return s
 }
 
+// nullableTime passes a timestamp through as UTC, or nil when unset.
+func nullableTime(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return t.UTC()
+}
+
 // mysqlDuplicateEntry is the error number for a unique key violation.
 const mysqlDuplicateEntry = 1062
 
@@ -436,10 +444,18 @@ func (s *MySQLStore) ClosedSummary(ctx context.Context, from, to time.Time) (int
 // RecordBar keeps what the strategy decided on a bar (one row per bar).
 func (s *MySQLStore) RecordBar(ctx context.Context, d BarDecision) error {
 	_, err := s.DB.ExecContext(ctx, `
-INSERT INTO bar_decisions (deployment_id, bar_time, close, action, holding, detail, result, decided_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO bar_decisions (deployment_id, bar_time, close, action, holding, detail, result, decided_at,
+  poll_started_at, bars_fetched_at, order_sent_at, ack_at, filled_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE close = VALUES(close), action = VALUES(action), holding = VALUES(holding),
-  detail = VALUES(detail), result = VALUES(result), decided_at = VALUES(decided_at)`,
-		d.DeploymentID, d.BarTime.UTC(), d.Close, d.Action, string(d.Holding), d.Detail, d.Result, d.DecidedAt.UTC())
+  detail = VALUES(detail), result = VALUES(result), decided_at = VALUES(decided_at),
+  poll_started_at = COALESCE(VALUES(poll_started_at), poll_started_at),
+  bars_fetched_at = COALESCE(VALUES(bars_fetched_at), bars_fetched_at),
+  order_sent_at = COALESCE(VALUES(order_sent_at), order_sent_at),
+  ack_at = COALESCE(VALUES(ack_at), ack_at),
+  filled_at = COALESCE(VALUES(filled_at), filled_at)`,
+		d.DeploymentID, d.BarTime.UTC(), d.Close, d.Action, string(d.Holding), d.Detail, d.Result, d.DecidedAt.UTC(),
+		nullableTime(d.PollStartedAt), nullableTime(d.BarsFetchedAt), nullableTime(d.OrderSentAt),
+		nullableTime(d.AckAt), nullableTime(d.FilledAt))
 	return err
 }

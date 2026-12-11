@@ -107,6 +107,10 @@ type Runner struct {
 	// decision is the bar decision being acted on, so a limit entry resolved
 	// later can add its outcome to the same record.
 	decision *BarDecision
+	// pollStartedAt / barsFetchedAt stamp the current Poll for the latency
+	// breakdown recorded on each BarDecision it judges.
+	pollStartedAt time.Time
+	barsFetchedAt time.Time
 	// outcomes collects what happened while acting on the current bar's signal.
 	outcomes []string
 	// strategyErr is the last strategy failure reported, so it is reported once.
@@ -145,6 +149,7 @@ func (r *Runner) HasPosition() bool {
 func (r *Runner) Poll(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pollStartedAt, r.barsFetchedAt = r.now(), time.Time{}
 
 	if !r.loaded {
 		pos, err := r.store.OpenPosition(ctx, r.dep.ID)
@@ -180,6 +185,7 @@ func (r *Runner) Poll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	r.barsFetchedAt = r.now()
 	for i, bar := range bars {
 		sig := r.strat.OnBar(toStrategyBar(bar), r.view())
 		r.lastBar = bar.OpenTime
@@ -223,6 +229,11 @@ func (r *Runner) Poll(ctx context.Context) error {
 			return err
 		}
 	}
+	if r.working == nil {
+		// The decision is settled; do not let a later tick-driven close stamp
+		// its order times onto this bar. A working limit entry keeps it.
+		r.decision = nil
+	}
 	return nil
 }
 
@@ -233,6 +244,14 @@ func (r *Runner) logBar(ctx context.Context, bar market.Bar, sig strategy.Signal
 	d := BarDecision{
 		DeploymentID: r.dep.ID, BarTime: bar.OpenTime, Close: bar.Close,
 		Action: string(sig.Action), DecidedAt: r.now(),
+	}
+	if !r.pollStartedAt.IsZero() {
+		t := r.pollStartedAt
+		d.PollStartedAt = &t
+	}
+	if !r.barsFetchedAt.IsZero() {
+		t := r.barsFetchedAt
+		d.BarsFetchedAt = &t
 	}
 	holding := "flat"
 	if r.pos != nil {
@@ -262,7 +281,7 @@ func (r *Runner) recordBar(ctx context.Context, d BarDecision) {
 // recordResult adds what became of a bar's signal to its decision: every
 // notice raised while acting on it (opened, skipped, rejected, ...).
 func (r *Runner) recordResult(ctx context.Context, d BarDecision) {
-	if len(r.outcomes) == 0 {
+	if len(r.outcomes) == 0 && d.OrderSentAt == nil {
 		return
 	}
 	d.Result = strings.Join(r.outcomes, " / ")
@@ -271,6 +290,40 @@ func (r *Runner) recordResult(ctx context.Context, d BarDecision) {
 	}
 	r.outcomes = nil
 	r.recordBar(ctx, d)
+}
+
+// markOrderSent / markAck / markFilled stamp the latency breakdown on the
+// bar decision being acted on. A signal can send two orders (a reversal
+// closes, then opens): the first send is kept, ack and fill track the last
+// order. Recording only; a nil decision (tick-driven close, retry) is fine.
+func (r *Runner) markOrderSent() {
+	if r.decision != nil && r.decision.OrderSentAt == nil {
+		t := r.now()
+		r.decision.OrderSentAt = &t
+	}
+}
+
+func (r *Runner) markAck() {
+	if r.decision != nil {
+		t := r.now()
+		r.decision.AckAt = &t
+	}
+}
+
+func (r *Runner) markFilled(at time.Time) {
+	markFilledOn(r.decision, at, r.now)
+}
+
+// markFilledOn stamps the broker-reported execution time (falling back to
+// the observation time when the broker did not report one).
+func markFilledOn(d *BarDecision, at time.Time, now func() time.Time) {
+	if d == nil {
+		return
+	}
+	if at.IsZero() {
+		at = now()
+	}
+	d.FilledAt = &at
 }
 
 // note keeps one line of what happened to the signal being acted on.
@@ -650,7 +703,11 @@ var errUnresolved = errors.New("order outcome could not be determined")
 // the order is looked up by its client order ID instead of being sent again.
 // When neither gives an answer, errUnresolved is returned.
 func (r *Runner) send(ctx context.Context, order Order, place func() (broker.OrderAck, error)) (Fill, error) {
+	r.markOrderSent()
 	ack, err := place()
+	if err == nil {
+		r.markAck()
+	}
 	var execs []broker.Execution
 	switch {
 	case errors.Is(err, broker.ErrUnknownResult):
@@ -668,7 +725,9 @@ func (r *Runner) send(ctx context.Context, order Order, place func() (broker.Ord
 		}
 	}
 
-	return fillOf(execs), nil
+	fill := fillOf(execs)
+	r.markFilled(fill.At)
+	return fill, nil
 }
 
 // fillOf sums executions into one fill at the size-weighted average price.

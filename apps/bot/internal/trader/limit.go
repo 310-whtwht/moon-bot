@@ -55,10 +55,14 @@ func (r *Runner) placeLimit(ctx context.Context, tag string, order Order, tick m
 		wait = defaultLimitWait
 	}
 
+	r.markOrderSent()
 	ack, err := r.broker.PlaceOpen(ctx, broker.OpenOrder{
 		ClientOrderID: order.ClientOrderID, Symbol: order.Symbol, Side: order.Side,
 		Type: broker.OrderLimit, Price: &limit, Size: order.Units, StrategyVersionID: r.version.ID,
 	})
+	if err == nil {
+		r.markAck()
+	}
 	if errors.Is(err, broker.ErrUnknownResult) {
 		return r.unresolved(ctx, order, fmt.Errorf("%w: %v", errUnresolved, err))
 	}
@@ -165,6 +169,8 @@ func (r *Runner) resolveWorking(ctx context.Context, force bool) error {
 	if !force && r.dep.LimitFallback == FallbackMarket {
 		// The market order is a new decision to the broker: its own order ID,
 		// and the guard, the spread limit and the risk checks all run again.
+		// Its order times belong to the bar the limit entry came from.
+		r.decision = w.decision
 		return r.open(ctx, w.tag+"m", w.side, w.stopDistance, w.reason, true)
 	}
 	return nil
@@ -177,6 +183,7 @@ func (r *Runner) fillWorking(ctx context.Context, execs []broker.Execution, rema
 	r.working = nil
 
 	fill := fillOf(execs)
+	markFilledOn(w.decision, fill.At, r.now)
 	order := w.order
 	partial := fill.Size.LessThan(order.Units)
 	order.Units = fill.Size
