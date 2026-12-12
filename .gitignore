@@ -125,3 +125,6 @@ temp/
 bin/
 # Tick recorder data (docker-compose.tickrecorder.yml)
 tick-data/
+
+# H-0019 prediction log data (docker-compose.h0019predlog.yml)
+h0019-data/

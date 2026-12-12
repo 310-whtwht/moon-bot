@@ -1,0 +1,37 @@
+# Standalone H-0019 prediction logger. Deliberately separate from
+# docker-compose.yml and docker-compose.tickrecorder.yml so
+# starting/stopping it can never recreate or disturb the Paper bot
+# stack or the tick recorder.
+#
+#   docker compose -f docker-compose.h0019predlog.yml up -d --build
+#   docker compose -f docker-compose.h0019predlog.yml logs -f
+#
+# Data lands in ${H0019_DATA_DIR:-./h0019-data} on the host:
+# h0019_log.jsonl is the append-only forward log (back it up;
+# it cannot be reconstructed after the fact).
+name: moon-bot-h0019predlog
+
+services:
+  h0019predlog:
+    build:
+      context: .
+      dockerfile: apps/h0019predlog/Dockerfile
+    image: moon-bot-h0019predlog
+    container_name: moomoo_h0019predlog
+    restart: unless-stopped
+    environment:
+      - H0019_DATA_DIR=/data
+      - H0019_TRAIN_FROM=${H0019_TRAIN_FROM:-2023-10-30}
+      # Public APIs only; no credentials are used or needed.
+    volumes:
+      - ${H0019_DATA_DIR:-./h0019-data}:/data
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
