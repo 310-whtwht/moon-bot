@@ -158,6 +158,9 @@ h0019predlog backfill                 # 足キャッシュ補完（初回約35�
 h0019predlog predict                  # 当日分を今すぐ（9:55 前のみ意味がある）
 h0019predlog actual                   # 当日実績
 h0019predlog report                   # 予測×実績の突き合わせ表示
+h0019predlog stage1 --data-dir <dir> --to <凍結終端日> --out <verdict.json>
+                                      # Stage 1 歴史ウォークフォワード評価（オフライン。
+                                      # キャッシュ不完全なら拒否。前向きログには触れない）
 h0019predlog predict --mock --date 2026-12-11 --data-dir /tmp/h0019-mock
 h0019predlog actual  --mock --date 2026-12-11 --data-dir /tmp/h0019-mock
 h0019predlog report  --data-dir /tmp/h0019-mock
@@ -177,6 +180,11 @@ h0019predlog report  --data-dir /tmp/h0019-mock
   コピーも同期すること（240 公示日 ≈ 2027-12 前後でちょうど境界）。
 - 学習終端（9:55 足）とライブ終端（09:54:30 ティッカー）の 30 秒差。
 - FRED vintage 改定、COT +7 日ラグの鮮度低下（上記）。
-- Stage 1（歴史ウォークフォワード評価）は本記録器の対象外。評価コードは
-  別途実装し、結果は `research/lab/verdicts/` と台帳に記録する（カード通り）。
+- Stage 1（歴史ウォークフォワード評価）は `stage1` サブコマンドとして
+  本パッケージに実装した（特徴量・モデルは記録器と同一実装を再利用し、
+  解釈の固定は `stage1.go` 冒頭コメント）。結果は
+  `research/lab/verdicts/H-0019-r1.json` と台帳・
+  `docs/backtests/2026-12-13-h0019-stage1.md` に記録した。
+  実行はオフライン評価のみで、前向き記録の稼働には影響しない
+  （再デプロイも不要）。
 - ログのバックアップは運用側の責任（追記専用ファイル 1 本）。

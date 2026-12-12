@@ -98,8 +98,10 @@ func run(args []string) error {
 		return cmdBackfill(cfg, args)
 	case "report":
 		return cmdReport(cfg, args)
+	case "stage1":
+		return cmdStage1(cfg, args)
 	default:
-		return fmt.Errorf("unknown command %q (want daemon|predict|actual|backfill|report)", cmd)
+		return fmt.Errorf("unknown command %q (want daemon|predict|actual|backfill|report|stage1)", cmd)
 	}
 }
 
