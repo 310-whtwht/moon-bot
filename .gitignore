@@ -123,3 +123,5 @@ temp/
 
 # Binaries
 bin/
+# Tick recorder data (docker-compose.tickrecorder.yml)
+tick-data/
