@@ -1,0 +1,35 @@
+# Standalone H-0024 JEPX recorder. Deliberately separate from the
+# other compose files so starting/stopping it can never disturb the
+# Paper bot, tick recorder, H-0019 prediction log, or weather recorder.
+#
+#   docker compose -f docker-compose.jepxrecorder.yml up -d --build
+#   docker compose -f docker-compose.jepxrecorder.yml logs -f
+#
+# Data lands in ${JEPX_DATA_DIR:-./jepx-data} on the host:
+# jepx_log.jsonl is the append-only forward log (back it up;
+# it cannot be reconstructed after the fact).
+name: moon-bot-jepxrecorder
+
+services:
+  jepxrecorder:
+    build:
+      context: .
+      dockerfile: apps/jepxrecorder/Dockerfile
+    image: moon-bot-jepxrecorder
+    container_name: moomoo_jepxrecorder
+    restart: unless-stopped
+    environment:
+      - JEPX_DATA_DIR=/data
+      # Public JEPX CSV only; no credentials are used or needed.
+    volumes:
+      - ${JEPX_DATA_DIR:-./jepx-data}:/data
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

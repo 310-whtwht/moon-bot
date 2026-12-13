@@ -183,6 +183,7 @@ r1 では H-0018 が合格しましたが、元の戦略が強いことによる
 | H-0020 東京時間のクロス円先行関係 | クロス円バスケットの直近5分が、モメンタム統制後も次の5分の USD/JPY を説明するか。ティック記録（2026-12-12開始）による前向きのみの検証で、合格ライン・ラグ・時間帯を事前に固定した。売買戦略ではないため lab.py run の対象外 | 未実行。コード未作成。詳細は [hypotheses/H-0020-tokyo-cross-leadlag.md](hypotheses/H-0020-tokyo-cross-leadlag.md) |
 | H-0021 ポジショニング極端×カレンダーの条件付け | COT 円投機筋が円売りに極端なゴトー日は仲値売りの分布が悪いか、その局面だけサイズ半分にする規則が無条件を上回るか。見送りではなくサイズ調整として評価し、閾値・倍率・合格ラインを事前に固定した。売買戦略ではないため lab.py run の対象外 | 未実行。コード未作成。詳細は [hypotheses/H-0021-cot-extreme-sizing.md](hypotheses/H-0021-cot-extreme-sizing.md) |
 | H-0023 東京の天気×仲値フロー | 東京の朝の天気（降水確率・実況降水・警報）で仲値の戻り R の分布を条件付けできるか。符号は負で事前固定し、主比較 M0b とゴトー日部分集合の符号一致で判定する前向きのみの検証。売買戦略ではないため lab.py run の対象外 | 記録開始（apps/weatherrecorder、yimac常駐）。詳細は [hypotheses/H-0023-tokyo-weather-nakane.md](hypotheses/H-0023-tokyo-weather-nakane.md) |
+| H-0024 電力価格（JEPX）×仲値フロー | 前日に確定するJEPX翌日受渡価格（東京エリアプライスの水準と前日比）で仲値の戻り R の分布を条件付けできるか。符号は正で事前固定し、主比較 M0b とゴトー日部分集合の符号一致で判定する前向きのみの検証。売買戦略ではないため lab.py run の対象外 | 記録開始（apps/jepxrecorder、yimac常駐）。詳細は [hypotheses/H-0024-jepx-nakane.md](hypotheses/H-0024-jepx-nakane.md) |
 
 ## まだ無いもの
 
