@@ -1,0 +1,35 @@
+# Standalone H-0023 weather recorder. Deliberately separate from the
+# other compose files so starting/stopping it can never disturb the
+# Paper bot, tick recorder, or H-0019 prediction log.
+#
+#   docker compose -f docker-compose.weatherrecorder.yml up -d --build
+#   docker compose -f docker-compose.weatherrecorder.yml logs -f
+#
+# Data lands in ${WEATHER_DATA_DIR:-./weather-data} on the host:
+# weather_log.jsonl is the append-only forward log (back it up;
+# it cannot be reconstructed after the fact).
+name: moon-bot-weatherrecorder
+
+services:
+  weatherrecorder:
+    build:
+      context: .
+      dockerfile: apps/weatherrecorder/Dockerfile
+    image: moon-bot-weatherrecorder
+    container_name: moomoo_weatherrecorder
+    restart: unless-stopped
+    environment:
+      - WEATHER_DATA_DIR=/data
+      # Public JMA JSON only; no credentials are used or needed.
+    volumes:
+      - ${WEATHER_DATA_DIR:-./weather-data}:/data
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
