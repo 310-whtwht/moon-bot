@@ -28,6 +28,8 @@ type config struct {
 	wsURL         string
 	retentionDays int
 	maxTotalBytes int64
+	dedup         bool
+	heartbeat     time.Duration
 }
 
 func loadConfig() (config, error) {
@@ -36,6 +38,8 @@ func loadConfig() (config, error) {
 		dataDir:       "/data",
 		retentionDays: 730,
 		maxTotalBytes: 50 << 30, // 50 GiB hard cap for compressed archives
+		dedup:         true,
+		heartbeat:     time.Minute,
 	}
 	if v := os.Getenv("TICK_SYMBOLS"); v != "" {
 		cfg.symbols = nil
@@ -63,6 +67,24 @@ func loadConfig() (config, error) {
 			return cfg, fmt.Errorf("invalid TICK_RETENTION_DAYS %q", v)
 		}
 		cfg.retentionDays = n
+	}
+	// TICK_DEDUP=off restores record-everything (rollback switch).
+	if v := os.Getenv("TICK_DEDUP"); v != "" {
+		switch strings.ToLower(v) {
+		case "on", "true", "1":
+			cfg.dedup = true
+		case "off", "false", "0":
+			cfg.dedup = false
+		default:
+			return cfg, fmt.Errorf("invalid TICK_DEDUP %q (want on/off)", v)
+		}
+	}
+	if v := os.Getenv("TICK_HEARTBEAT_SEC"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return cfg, fmt.Errorf("invalid TICK_HEARTBEAT_SEC %q", v)
+		}
+		cfg.heartbeat = time.Duration(n) * time.Second
 	}
 	if v := os.Getenv("TICK_MAX_TOTAL_MB"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
@@ -103,8 +125,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	log.Printf("recording %s to %s (retention %dd, archive cap %d MiB)",
-		strings.Join(cfg.symbols, ","), cfg.dataDir, cfg.retentionDays, cfg.maxTotalBytes>>20)
+	log.Printf("recording %s to %s (retention %dd, archive cap %d MiB, dedup=%v heartbeat=%s)",
+		strings.Join(cfg.symbols, ","), cfg.dataDir, cfg.retentionDays, cfg.maxTotalBytes>>20,
+		cfg.dedup, cfg.heartbeat)
 
 	flush := time.NewTicker(time.Second)
 	defer flush.Stop()
@@ -113,9 +136,15 @@ func run() error {
 	maintain := time.NewTicker(time.Hour)
 	defer maintain.Stop()
 
-	counts := map[string]int64{}
-	var total int64
+	var filter *dedupFilter
+	if cfg.dedup {
+		filter = newDedupFilter(cfg.heartbeat)
+	}
+	counts := map[string]int64{}   // recorded rows per symbol
+	received := map[string]int64{} // received ticks per symbol
+	var total, totalReceived int64
 	var lastTick time.Time
+	lastDate := ""
 
 	for {
 		select {
@@ -128,19 +157,30 @@ func run() error {
 				return w.close()
 			}
 			recv := time.Now()
+			received[tick.Key.Symbol]++
+			totalReceived++
+			lastTick = recv
+			if date := fileDate(recv); date != lastDate {
+				if lastDate != "" && filter != nil {
+					filter.reset() // rotation: first row per symbol always recorded
+				}
+				lastDate = date
+			}
+			if filter != nil && !filter.accept(tick, recv) {
+				continue
+			}
 			if err := w.write(tick, recv); err != nil {
 				return err
 			}
 			counts[tick.Key.Symbol]++
 			total++
-			lastTick = recv
 		case <-flush.C:
 			if err := w.flush(); err != nil {
 				return err
 			}
 		case <-stats.C:
-			log.Printf("stats: total=%d %s last_tick_age=%s file=%s",
-				total, formatCounts(counts), ageString(lastTick), w.currentPath())
+			log.Printf("stats: received=%d recorded=%d %s last_tick_age=%s file=%s",
+				totalReceived, total, formatCounts(counts), ageString(lastTick), w.currentPath())
 		case now := <-maintain.C:
 			w.maintain(now)
 		}
