@@ -1,0 +1,69 @@
+# 相関マイニング前向き記録の事前登録カード（2026-12-14、ユーザー承認済み）。
+# 売買戦略ではなく分布予測の実験。lab.py run の対象ではない（script/params は意図的に書かない）。
+# 記録は VM 側 recorder.py（hidden_files/moon-bot-correlation/）で 2026-12-14 開始。
+# 合格ライン・特徴量・符号・対象の変更は revision 上げ＋新試行の場合のみ。
+id: H-0028
+revision: 1
+stage: idea
+flow: F-021
+title: TWSE外国人売買フロー（→USD/TWD、出口確認が前提）
+why: >-
+  外国人の台湾株買い越しはTWD買い需要を決済（T+2）まで残し、翌日USD/TWDを
+  押し下げる経路。遡及検証（2026-12-14、952営業日）で翌日USD/TWD IC -0.147
+  （t約-4.5、前後半・年別で安定）を確認したが、これは候補発見までであり採用は
+  前向き再現が条件。改定前初版と公表時刻は前向き保存でしか再現できない。
+  出口USD/TWDはGMO取扱外・IG取扱とスプレッド未確認のため、現時点は記録のみで
+  判定は出口確認後。TAIEX・日経への接続は遡及検証で棄却済みのため対象にしない。
+counterparty: >-
+  台湾株を売買し決済でTWDを受け払いする外国人投資家。決済通貨需要は価格を
+  選べない。エッジ源泉: (1)決済フローは機械的。(2)初版の前向き記録と執行可能
+  価格での再測定をする参加者は少ない。(3)容量はマイナー通貨の流動性が上限。
+  (4)衰退条件=決済制度変更、外国人規制変更、スプレッドが効果を食うこと。
+kind: prediction_experiment
+runnable: false
+symbol: USD_TWD
+interval: 1d
+found_on_same_data: true  # 遡及検証で効果を見た上で登録。前向き再現が採用条件
+experiment:
+  registered_on: "2026-12-14"
+  question: >-
+    当日公表の外国人ネット買い（初版）で、翌営業日USD/TWD変化の分布を
+    無条件平均より out-of-sample で予測できるか。執行可能価格で測り直す。
+  signed_hypothesis: >-
+    外国人ネット買いが大きいほど翌日USD/TWDは低下する（係数負）。逆向きは棄却。
+    効果は翌日に集中し2日目以降は消えることが遡及検証で示唆されており、
+    ホライズンは翌営業日のみで固定する。
+    features:
+    primary:
+      - name: foreign_net_ntd
+        definition: TWSE BFI82U 外国人（大陸投資家含む、外資系ディーラー除く）ネット売買額（NTD、初版）
+        mechanism: 買い越しでTWD決済需要が残り翌日USD/TWD低下（負）
+    source: >-
+      出典：Taiwan Stock Exchange（TWSE）公式CSV BFI82U。出所明記、
+      毎日18:35 JST取得＋21:05改定チェック。規約条文は未確認のため
+      収益化判断の前に確認する。
+  models:
+    primary_m1: Ridge 回帰のみ（主特徴量＋必要なダミー）。標準化は学習期間内のみ、λ は expanding ウォークフォワードで選択。特徴量選択はしない
+    prohibited: 勾配ブースティング・深層学習・単変量スクリーニング・補助観測の後付け投入を合否判定に使わない
+  evaluation:
+    forward_only: 最終判定は記録開始後の前向きサンプルのみ。過去データは定義固定・実装確認まで
+    stages: 初期学習120日 → screening 120日 → 最終判定240日（約2年）。screening 結果でライン・定義・符号を動かさない
+    primary_metric: out-of-sample Spearman IC と主比較に対する MSE 改善率
+    missing: 欠測日は除外するが件数を報告。除外率10%超で判定保留。バックフィル禁止
+  pass_lines:
+    screening:
+      all_required: ["IC >= 0.08", "主比較に対する MSE 改善率 >= 0.5%", "前半・後半とも IC > 0", "主特徴量の係数符号が事前固定と一致"]
+    final:
+      all_required: ["最終240日の out-of-sample IC >= 0.12", "IC の t 値 >= gates.required_t(最終評価時点の総試行数)", "主比較に対する MSE 改善率 >= 1%", "コスト込み経済価値が正"]
+  rejection:
+    - screening を1つでも落としたら棄却。同じデータで特徴量を削って再挑戦しない
+    - 符号逆転は仮説棄却。逆向き採用は revision 上げ＋新試行＋前向きリセット
+    - known_time 違反が見つかったら評価無効、revision 上げて数え直す
+    - 取得仕様変更・公表停止で除外率10%超なら判定保留。定義変更で再開する場合は新試行
+  trial_counting:
+    - 本実験の評価1回 = 試行1。補助観測を使う評価も別に試行1
+    - 相関マイニング同時並走候補と試行カウントは合算する。検討して外した候補も設計書に記録済み
+    - 評価時は verdicts/ に結果を残し ledger.csv に追記する。台帳の行は消さない
+  prerequisites:
+    - IG等でUSD/TWDの取扱とスプレッド実測を確認するまで判定対象外（記録のみ）。粗効果は約3.7bp/日で、往復スプレッド5bp級なら消滅する
+    - 前向き判定の価格は執行可能価格で測る（FRED正午レートの遡及結果とは別物として扱う）
