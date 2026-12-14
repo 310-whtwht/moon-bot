@@ -190,6 +190,8 @@ r1 では H-0018 が合格しましたが、元の戦略が強いことによる
 | H-0027 米国債決済カレンダー＋TGA | 今後1〜5営業日のネット発行決済額とTGA変化で BTC 等のリターン分布を条件付けできるか。符号は負で事前固定する前向きのみの検証。売買戦略ではないため lab.py run の対象外 | 記録開始 2026-12-14（VM recorder.py ustsy）。詳細は [hypotheses/H-0027-us-treasury-settlement-tga.yaml](hypotheses/H-0027-us-treasury-settlement-tga.yaml) |
 | H-0028 TWSE外国人売買フロー | 外国人ネット買い（初版）で翌営業日USD/TWD変化の分布を条件付けできるか。符号は負で事前固定。遡及検証で候補発見済みのため前向き再現が採用条件。出口・スプレッド確認まで判定対象外（記録のみ） | 記録開始 2026-12-14（VM recorder.py twse）。詳細は [hypotheses/H-0028-twse-foreign-flow.yaml](hypotheses/H-0028-twse-foreign-flow.yaml) |
 
+| H-0029 フィックス複製（ECB・ロンドン16時・月末） | 仲値と同型のフィックス反転をECB・ロンドンへ複製できるか。USD/JPY主対象、符号はECB=-1・ロンドン=+1（JPY例外）で事前固定、月末は交互作用のみ。Stage 1遡及は棄却専用、最終判定は前向き240フィックス日＋コスト控除後。売買戦略候補だが検証前のため lab.py run の対象外 | 未実行。ティック記録で前向き実測可能。詳細は [hypotheses/H-0029-fix-replication.yaml](hypotheses/H-0029-fix-replication.yaml) |
+
 ## まだ無いもの
 
 
