@@ -1,8 +1,11 @@
 name: Deploy to OCI
 
+# Disabled 2026-12-14: OCI is the former deployment target (current: yimac),
+# and oracle-actions/setup-oci-cli no longer exists (404), so every push to
+# main failed immediately. Automatic trigger removed; manual dispatch kept
+# so the workflow can be revived by restoring the push trigger and replacing
+# the setup action (e.g. pip-installed oci-cli).
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
 
 env:
