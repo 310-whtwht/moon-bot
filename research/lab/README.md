@@ -185,6 +185,10 @@ r1 では H-0018 が合格しましたが、元の戦略が強いことによる
 | H-0022 仲値前ティック・ミクロ構造 | 公示直前（9:40〜9:54:30）のクォート変化イベント列から作る6特徴量で仲値の戻り R の分布を条件付けできるか。主比較 M0b とゴトー日部分集合の符号一致で判定する前向きのみの検証。売買戦略ではないため lab.py run の対象外 | 記録中（ティック記録器、2026-12-12開始）。詳細は [hypotheses/H-0022-nakane-tick-microstructure.md](hypotheses/H-0022-nakane-tick-microstructure.md) |
 | H-0023 東京の天気×仲値フロー | 東京の朝の天気（降水確率・実況降水・警報）で仲値の戻り R の分布を条件付けできるか。符号は負で事前固定し、主比較 M0b とゴトー日部分集合の符号一致で判定する前向きのみの検証。売買戦略ではないため lab.py run の対象外 | 記録開始（apps/weatherrecorder、yimac常駐）。詳細は [hypotheses/H-0023-tokyo-weather-nakane.md](hypotheses/H-0023-tokyo-weather-nakane.md) |
 | H-0024 電力価格（JEPX）×仲値フロー | 前日に確定するJEPX翌日受渡価格（東京エリアプライスの水準と前日比）で仲値の戻り R の分布を条件付けできるか。符号は正で事前固定し、主比較 M0b とゴトー日部分集合の符号一致で判定する前向きのみの検証。売買戦略ではないため lab.py run の対象外 | 記録開始（apps/jepxrecorder、yimac常駐）。詳細は [hypotheses/H-0024-jepx-nakane.md](hypotheses/H-0024-jepx-nakane.md) |
+| H-0025 日銀当座預金増減要因×仲値フロー | 前日18時頃公表の財政等要因予想（払超/受超）で仲値の戻り R の分布を条件付けできるか。符号は正で事前固定し、主比較 M0b で判定する前向きのみの検証。売買戦略ではないため lab.py run の対象外 | 記録開始 2026-12-14（VM recorder.py boj）。詳細は [hypotheses/H-0025-boj-treasury-factors-nakane.yaml](hypotheses/H-0025-boj-treasury-factors-nakane.yaml) |
+| H-0026 道路交通量×仲値フロー | 東京圏の朝7〜9時交通量・大型車比率で仲値の戻り R の分布を条件付けできるか。符号は正で事前固定し、主比較 M0b で判定する前向きのみの検証。売買戦略ではないため lab.py run の対象外 | 記録開始 2026-12-14（VM recorder.py traffic）。詳細は [hypotheses/H-0026-tokyo-traffic-nakane.yaml](hypotheses/H-0026-tokyo-traffic-nakane.yaml) |
+| H-0027 米国債決済カレンダー＋TGA | 今後1〜5営業日のネット発行決済額とTGA変化で BTC 等のリターン分布を条件付けできるか。符号は負で事前固定する前向きのみの検証。売買戦略ではないため lab.py run の対象外 | 記録開始 2026-12-14（VM recorder.py ustsy）。詳細は [hypotheses/H-0027-us-treasury-settlement-tga.yaml](hypotheses/H-0027-us-treasury-settlement-tga.yaml) |
+| H-0028 TWSE外国人売買フロー | 外国人ネット買い（初版）で翌営業日USD/TWD変化の分布を条件付けできるか。符号は負で事前固定。遡及検証で候補発見済みのため前向き再現が採用条件。出口・スプレッド確認まで判定対象外（記録のみ） | 記録開始 2026-12-14（VM recorder.py twse）。詳細は [hypotheses/H-0028-twse-foreign-flow.yaml](hypotheses/H-0028-twse-foreign-flow.yaml) |
 
 ## まだ無いもの
 

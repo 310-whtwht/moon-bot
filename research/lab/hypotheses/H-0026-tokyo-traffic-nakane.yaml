@@ -1,0 +1,65 @@
+# 相関マイニング前向き記録の事前登録カード（2026-12-14、ユーザー承認済み）。
+# 売買戦略ではなく分布予測の実験。lab.py run の対象ではない（script/params は意図的に書かない）。
+# 記録は VM 側 recorder.py（hidden_files/moon-bot-correlation/）で 2026-12-14 開始。
+# 合格ライン・特徴量・符号・対象の変更は revision 上げ＋新試行の場合のみ。
+id: H-0026
+revision: 1
+stage: idea
+flow: F-019
+title: 道路交通量（東京・朝）×仲値フロー
+why: >-
+  朝7〜9時の首都圏国道交通量（特に大型車）は通勤出社と物流稼働の同時計測であり、
+  天気が行動を変えた結果を直接測る。稼働が高い日は支払い・銀行オペレーションが
+  仲値に集中し戻り R が大きい。過去は1〜3か月しか遡れず前向き記録の価値が最大。
+counterparty: >-
+  仲値でドルを買う実需の担当者と物流。決済日は変えられないが朝の稼働で
+  執行の集まり具合が変わる。エッジ源泉: (1)実需は値を選べない。(2)交通量を
+  仲値条件付けに使う参加者はほぼいない。(3)容量は仲値売りの配分改善が上限。
+  (4)衰退条件=API仕様・規約変更、在宅勤務定着で出社と決済の連動が切れること。
+kind: prediction_experiment
+runnable: false
+symbol: USD_JPY
+interval: 1d
+found_on_same_data: false
+experiment:
+  registered_on: "2026-12-14"
+  question: >-
+    当日07時・08時台の東京圏交通量集計（09:40取得、known_time < 9:55）で、
+    当日公示日の戻り R の分布を M0b より out-of-sample で予測できるか。
+  signed_hypothesis: >-
+    交通量総量・大型車比率が高いほど R は大きい（係数正）。逆向きは棄却。
+    天気（H-0023）との共線性は評価時に報告するが合否は本カード単体で判定する。
+    features:
+    primary:
+      - name: traffic_total_07_08
+        definition: 定義v1固定（bbox 139.5,35.5-140.0,35.9、一般国道、07時台+08時台1時間値、両方向・全車種合計台数）
+        mechanism: 稼働高で支払い集中、R 大（正）
+      - name: traffic_large_ratio_07_08
+        definition: 同集計の大型車比率（大型/総量）
+        mechanism: 物流稼働の代理。高いほど輸入貨物の国内移動が厚く R 大（正）
+    source: >-
+      出典：国土交通省／JARTIC 道路交通量オープンAPI（t_travospublic_measure_1h）。
+      出所明記、1日1回09:40取得。利用規約の商用可否条文は未確認のため、
+      収益化判断の前に確認する。集計定義変更は revision 上げ＋新試行。
+  models:
+    primary_m1: Ridge 回帰のみ（主特徴量＋必要なダミー）。標準化は学習期間内のみ、λ は expanding ウォークフォワードで選択。特徴量選択はしない
+    prohibited: 勾配ブースティング・深層学習・単変量スクリーニング・補助観測の後付け投入を合否判定に使わない
+  evaluation:
+    forward_only: 最終判定は記録開始後の前向きサンプルのみ。過去データは定義固定・実装確認まで
+    stages: 初期学習120日 → screening 120日 → 最終判定240日（約2年）。screening 結果でライン・定義・符号を動かさない
+    primary_metric: out-of-sample Spearman IC と主比較に対する MSE 改善率
+    missing: 欠測日は除外するが件数を報告。除外率10%超で判定保留。バックフィル禁止
+  pass_lines:
+    screening:
+      all_required: ["IC >= 0.08", "主比較に対する MSE 改善率 >= 0.5%", "前半・後半とも IC > 0", "主特徴量の係数符号が事前固定と一致"]
+    final:
+      all_required: ["最終240日の out-of-sample IC >= 0.12", "IC の t 値 >= gates.required_t(最終評価時点の総試行数)", "主比較に対する MSE 改善率 >= 1%", "コスト込み経済価値が正"]
+  rejection:
+    - screening を1つでも落としたら棄却。同じデータで特徴量を削って再挑戦しない
+    - 符号逆転は仮説棄却。逆向き採用は revision 上げ＋新試行＋前向きリセット
+    - known_time 違反が見つかったら評価無効、revision 上げて数え直す
+    - 取得仕様変更・公表停止で除外率10%超なら判定保留。定義変更で再開する場合は新試行
+  trial_counting:
+    - 本実験の評価1回 = 試行1。補助観測を使う評価も別に試行1
+    - 相関マイニング同時並走候補と試行カウントは合算する。検討して外した候補も設計書に記録済み
+    - 評価時は verdicts/ に結果を残し ledger.csv に追記する。台帳の行は消さない

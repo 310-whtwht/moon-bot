@@ -1,0 +1,66 @@
+# 相関マイニング前向き記録の事前登録カード（2026-12-14、ユーザー承認済み）。
+# 売買戦略ではなく分布予測の実験。lab.py run の対象ではない（script/params は意図的に書かない）。
+# 記録は VM 側 recorder.py（hidden_files/moon-bot-correlation/）で 2026-12-14 開始。
+# 合格ライン・特徴量・符号・対象の変更は revision 上げ＋新試行の場合のみ。
+id: H-0025
+revision: 1
+stage: idea
+flow: F-018
+title: 日銀当座預金増減要因（財政等要因・翌日予想）×仲値フロー
+why: >-
+  財政等要因の払超（償還・利払い・財政支出で民間に円資金が戻る日）は再投資・
+  外貨転換でドル買いが出やすく、大規模受超（税収・発行払込・介入T+2決済で
+  円資金吸収）は資金逼迫でドル買いが弱まる。翌営業日予想は前日18時頃公表で
+  known_time < 9:55 を厳密に満たし、予想版は前向き保存しないと再現できない。
+  国債償還・発行カレンダーは同一経路として本候補に統合し1試行として数える。
+counterparty: >-
+  仲値で値を選ばずドルを買う実需と、財政資金の受け払いで円資金残高が機械的に
+  変わる金融機関・投資家。エッジ源泉: (1)財政フローは価格を選べない。(2)予想版の
+  構造化前向き記録をする参加者は少ない。(3)容量は仲値売りの配分改善が上限。
+  (4)衰退条件=公表形式変更、実需決済の分散執行進展。
+kind: prediction_experiment
+runnable: false
+symbol: USD_JPY
+interval: 1d
+found_on_same_data: false
+experiment:
+  registered_on: "2026-12-14"
+  question: >-
+    前日18時頃公表の財政等要因予想（払超/受超）で、翌公示日の戻り R の分布を
+    ゴトー日ダミー単体（M0b）より out-of-sample で予測できるか。
+  signed_hypothesis: >-
+    財政等要因予想が払超（正）に大きいほど R は大きい（係数正）。受超が大きいほど
+    R は小さい。逆向きは棄却。
+    features:
+    primary:
+      - name: treasury_funds_projection_100m_yen
+        definition: 翌営業日分の財政等要因予想（億円、受超=マイナス表記の符号をそのまま使う）
+        mechanism: 払超で円資金が民間に戻りドル買いが厚く R 大（正）
+      - name: surplus_shortage_projection_100m_yen
+        definition: 翌営業日分の資金過不足予想（億円）
+        mechanism: 資金余剰が大きいほどドル買い余地が厚く R 大（正）
+    source: >-
+      出典：日本銀行「日銀当座預金増減要因と金融調節」日次XLSX。出所明記、
+      1日1回取得、raw版ファイル保存。商用転載は事前相談とされるため転載しない。
+  models:
+    primary_m1: Ridge 回帰のみ（主特徴量＋必要なダミー）。標準化は学習期間内のみ、λ は expanding ウォークフォワードで選択。特徴量選択はしない
+    prohibited: 勾配ブースティング・深層学習・単変量スクリーニング・補助観測の後付け投入を合否判定に使わない
+  evaluation:
+    forward_only: 最終判定は記録開始後の前向きサンプルのみ。過去データは定義固定・実装確認まで
+    stages: 初期学習120日 → screening 120日 → 最終判定240日（約2年）。screening 結果でライン・定義・符号を動かさない
+    primary_metric: out-of-sample Spearman IC と主比較に対する MSE 改善率
+    missing: 欠測日は除外するが件数を報告。除外率10%超で判定保留。バックフィル禁止
+  pass_lines:
+    screening:
+      all_required: ["IC >= 0.08", "主比較に対する MSE 改善率 >= 0.5%", "前半・後半とも IC > 0", "主特徴量の係数符号が事前固定と一致"]
+    final:
+      all_required: ["最終240日の out-of-sample IC >= 0.12", "IC の t 値 >= gates.required_t(最終評価時点の総試行数)", "主比較に対する MSE 改善率 >= 1%", "コスト込み経済価値が正"]
+  rejection:
+    - screening を1つでも落としたら棄却。同じデータで特徴量を削って再挑戦しない
+    - 符号逆転は仮説棄却。逆向き採用は revision 上げ＋新試行＋前向きリセット
+    - known_time 違反が見つかったら評価無効、revision 上げて数え直す
+    - 取得仕様変更・公表停止で除外率10%超なら判定保留。定義変更で再開する場合は新試行
+  trial_counting:
+    - 本実験の評価1回 = 試行1。補助観測を使う評価も別に試行1
+    - 相関マイニング同時並走候補と試行カウントは合算する。検討して外した候補も設計書に記録済み
+    - 評価時は verdicts/ に結果を残し ledger.csv に追記する。台帳の行は消さない

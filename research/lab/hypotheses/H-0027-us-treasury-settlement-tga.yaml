@@ -1,0 +1,66 @@
+# 相関マイニング前向き記録の事前登録カード（2026-12-14、ユーザー承認済み）。
+# 売買戦略ではなく分布予測の実験。lab.py run の対象ではない（script/params は意図的に書かない）。
+# 記録は VM 側 recorder.py（hidden_files/moon-bot-correlation/）で 2026-12-14 開始。
+# 合格ライン・特徴量・符号・対象の変更は revision 上げ＋新試行の場合のみ。
+id: H-0027
+revision: 1
+stage: idea
+flow: F-020
+title: 米国債決済カレンダー＋TGA入出金（米ドル流動性）
+why: >-
+  大型の国債決済日は投資家から財務省へ現金が移動し銀行準備金が減る。予定は
+  既知でも現金移動は将来起きるため織り込み済み問題に強い。TGA残高増加も
+  同じく民間流動性を吸収する。出口は BTC・USD/JPY（既存口座）と SPY（moomoo、
+  口座確認次第）。SRF/ON RRP・SOFRは同一経路として統合し1試行として数える。
+counterparty: >-
+  決済日に現金払込を迫られる国債投資家と、準備金減少で資金調達条件が変わる
+  ディーラー。エッジ源泉: (1)決済は価格を選べない。(2)決済カレンダー×TGAの
+  版付き構造化記録は少ない。(3)容量は小口執行の範囲。(4)衰退条件=財務省の
+  現金管理方針変更、準備金潤沢局面で感応度が消えること。
+kind: prediction_experiment
+runnable: false
+symbol: BTC_USD
+interval: 1d
+found_on_same_data: false
+experiment:
+  registered_on: "2026-12-14"
+  question: >-
+    今後1〜5営業日のネット発行決済額とTGA変化で、対象資産（主: BTC、副: USD/JPY、
+    SPYは口座確認後）の翌日〜5日リターン分布を無条件平均より予測できるか。
+    対象資産の変更は revision 上げ＋新試行。
+  signed_hypothesis: >-
+    ネット決済額が大きいほど、TGAが増えるほど、BTC/SPYは下落しやすい（係数負）。
+    USD/JPYはドル資金逼迫経由で上昇しやすい（係数正、副次）。逆向きは棄却。
+    features:
+    primary:
+      - name: net_issuance_next5bd_usd
+        definition: TreasuryDirect upcoming の発行予定を issueDate で集計した今後5営業日の合計発行額（償還は別途記録し、ネット化は定義v1では発行総額で固定）
+        mechanism: 決済現金移動で準備金減、リスク資産に逆風（負）
+      - name: tga_change_musd
+        definition: DTS TGA残高の直近公表値の前回公表値からの変化（百万ドル）
+        mechanism: TGA増は民間流動性吸収（負）
+    source: >-
+      出典：U.S. Department of the Treasury（Fiscal Data API / TreasuryDirect）。
+      キー不要、1日1回07:35 JST取得、upcoming予定表のraw版保存。
+  models:
+    primary_m1: Ridge 回帰のみ（主特徴量＋必要なダミー）。標準化は学習期間内のみ、λ は expanding ウォークフォワードで選択。特徴量選択はしない
+    prohibited: 勾配ブースティング・深層学習・単変量スクリーニング・補助観測の後付け投入を合否判定に使わない
+  evaluation:
+    forward_only: 最終判定は記録開始後の前向きサンプルのみ。過去データは定義固定・実装確認まで
+    stages: 初期学習120日 → screening 120日 → 最終判定240日（約2年）。screening 結果でライン・定義・符号を動かさない
+    primary_metric: out-of-sample Spearman IC と主比較に対する MSE 改善率
+    missing: 欠測日は除外するが件数を報告。除外率10%超で判定保留。バックフィル禁止
+  pass_lines:
+    screening:
+      all_required: ["IC >= 0.08", "主比較に対する MSE 改善率 >= 0.5%", "前半・後半とも IC > 0", "主特徴量の係数符号が事前固定と一致"]
+    final:
+      all_required: ["最終240日の out-of-sample IC >= 0.12", "IC の t 値 >= gates.required_t(最終評価時点の総試行数)", "主比較に対する MSE 改善率 >= 1%", "コスト込み経済価値が正"]
+  rejection:
+    - screening を1つでも落としたら棄却。同じデータで特徴量を削って再挑戦しない
+    - 符号逆転は仮説棄却。逆向き採用は revision 上げ＋新試行＋前向きリセット
+    - known_time 違反が見つかったら評価無効、revision 上げて数え直す
+    - 取得仕様変更・公表停止で除外率10%超なら判定保留。定義変更で再開する場合は新試行
+  trial_counting:
+    - 本実験の評価1回 = 試行1。補助観測を使う評価も別に試行1
+    - 相関マイニング同時並走候補と試行カウントは合算する。検討して外した候補も設計書に記録済み
+    - 評価時は verdicts/ に結果を残し ledger.csv に追記する。台帳の行は消さない
