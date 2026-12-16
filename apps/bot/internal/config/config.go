@@ -21,6 +21,10 @@ type Config struct {
 type TraderConfig struct {
 	Enabled      bool
 	PollInterval time.Duration
+	// BarBoundaryOffset is how long after a bar boundary the boundary poll
+	// fires (TRADER_BAR_BOUNDARY_OFFSET, default 2s). Negative disables
+	// boundary polling; the PollInterval safety poll always runs.
+	BarBoundaryOffset time.Duration
 	// ReconcileInterval is how often positions are compared with the broker.
 	ReconcileInterval   time.Duration
 	PaperInitialBalance float64
@@ -108,6 +112,7 @@ func Load() *Config {
 		Trader: TraderConfig{
 			Enabled:             getEnv("TRADER_ENABLED", "true") == "true",
 			PollInterval:        getDuration("TRADER_POLL_INTERVAL", 30*time.Second),
+			BarBoundaryOffset:   getOffsetDuration("TRADER_BAR_BOUNDARY_OFFSET", 2*time.Second),
 			ReconcileInterval:   getDuration("TRADER_RECONCILE_INTERVAL", 5*time.Minute),
 			PaperInitialBalance: getFloat("PAPER_INITIAL_BALANCE", 30000),
 			KillSwitch:          getEnv("KILL_SWITCH", "false") == "true",
@@ -166,6 +171,22 @@ func getDuration(key string, defaultValue time.Duration) time.Duration {
 	}
 	v, err := time.ParseDuration(raw)
 	if err != nil || v <= 0 {
+		log.Printf("config: invalid %s=%q, using default %s", key, raw, defaultValue)
+		return defaultValue
+	}
+	return v
+}
+
+// getOffsetDuration is getDuration for offsets that may be zero or negative
+// (negative disables the feature). Values over a minute are rejected as
+// typos: a boundary offset that large defeats its purpose.
+func getOffsetDuration(key string, defaultValue time.Duration) time.Duration {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return defaultValue
+	}
+	v, err := time.ParseDuration(raw)
+	if err != nil || v > time.Minute {
 		log.Printf("config: invalid %s=%q, using default %s", key, raw, defaultValue)
 		return defaultValue
 	}
