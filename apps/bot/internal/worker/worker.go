@@ -175,14 +175,15 @@ func (w *Worker) startTrader(ctx context.Context) error {
 
 	host, _ := os.Hostname()
 	manager := &trader.Manager{
-		Store:        store,
-		Brokers:      brokers,
-		Guard:        trader.SwitchGuard{Store: store, EnvActive: tc.KillSwitch},
-		Notifier:     notifier,
-		Kills:        store,
-		Ops:          store,
-		Instance:     host,
-		PollInterval: tc.PollInterval,
+		Store:             store,
+		Brokers:           brokers,
+		Guard:             trader.SwitchGuard{Store: store, EnvActive: tc.KillSwitch},
+		Notifier:          notifier,
+		Kills:             store,
+		Ops:               store,
+		Instance:          host,
+		PollInterval:      tc.PollInterval,
+		BarBoundaryOffset: &tc.BarBoundaryOffset,
 		Config: trader.Config{
 			AccountLimits: tc.AccountLimits, GlobalLimits: tc.GlobalLimits,
 			ReconcileInterval: tc.ReconcileInterval, LiveMinPaperTrades: tc.LiveMinPaperTrades,

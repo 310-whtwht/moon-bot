@@ -31,6 +31,10 @@ type Manager struct {
 	// Instance identifies this bot in heartbeats.
 	Instance     string
 	PollInterval time.Duration
+	// BarBoundaryOffset, when set, adds a poll at each bar boundary plus
+	// this offset, on top of the PollInterval safety poll. Nil means the
+	// default of 2s; a negative value disables boundary polling.
+	BarBoundaryOffset *time.Duration
 
 	mu          sync.Mutex
 	runners     map[string]*Runner
@@ -70,6 +74,10 @@ func (m *Manager) defaults() {
 	}
 	if m.startedAt.IsZero() {
 		m.startedAt = m.Now()
+	}
+	if m.BarBoundaryOffset == nil {
+		offset := 2 * time.Second
+		m.BarBoundaryOffset = &offset
 	}
 	m.Config = m.Config.withDefaults()
 }
@@ -366,9 +374,89 @@ func (m *Manager) WatchExecutions(ctx context.Context, brokerName string, events
 	}
 }
 
+// boundaryRetryInterval / boundaryMaxRetries bound the short retries after a
+// boundary poll that did not see the just-closed bar yet (the broker may
+// publish it a few seconds late). Retrying here, rather than waiting for the
+// next safety poll, keeps the worst case near the boundary instead of up to
+// PollInterval after it.
+const (
+	boundaryRetryInterval = 2 * time.Second
+	boundaryMaxRetries    = 4
+)
+
+// nextBoundaryFire returns the next bar boundary (aligned to the Unix epoch,
+// as bar open times are) and when to poll for it: boundary + offset.
+func nextBoundaryFire(now time.Time, barLen, offset time.Duration) (fire, boundary time.Time) {
+	elapsed := now.Add(-offset).UnixNano()
+	step := barLen.Nanoseconds()
+	boundary = time.Unix(0, (elapsed/step+1)*step).UTC()
+	return boundary.Add(offset), boundary
+}
+
+// boundaryPlan picks the next boundary poll from the runners' timeframes:
+// the smallest bar length wins, so every deployment is polled at its own
+// boundary. Daily bars are excluded; their boundary is not epoch-aligned
+// for every broker, and the safety poll covers them.
+func (m *Manager) boundaryPlan(now time.Time) (fire, boundary time.Time, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.defaults()
+	if *m.BarBoundaryOffset < 0 {
+		return time.Time{}, time.Time{}, false
+	}
+	var minLen time.Duration
+	for _, r := range m.runners {
+		r.mu.Lock()
+		barLen, err := r.dep.Timeframe.Duration()
+		r.mu.Unlock()
+		if err != nil || barLen >= 24*time.Hour {
+			continue
+		}
+		if minLen == 0 || barLen < minLen {
+			minLen = barLen
+		}
+	}
+	if minLen == 0 {
+		return time.Time{}, time.Time{}, false
+	}
+	fire, boundary = nextBoundaryFire(now, minLen, *m.BarBoundaryOffset)
+	return fire, boundary, true
+}
+
+// boundarySatisfied reports whether every runner whose bar closes at
+// boundary has already processed that bar. If not, the broker has not
+// published it yet (or the market is closed) and a short retry is due.
+func (m *Manager) boundarySatisfied(boundary time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.runners {
+		r.mu.Lock()
+		barLen, err := r.dep.Timeframe.Duration()
+		lastBar := r.lastBar
+		r.mu.Unlock()
+		if err != nil || barLen >= 24*time.Hour {
+			continue
+		}
+		if boundary.Unix()%int64(barLen/time.Second) != 0 {
+			continue // this runner's bar does not close at boundary
+		}
+		if lastBar.Before(boundary.Add(-barLen)) {
+			return false
+		}
+	}
+	return true
+}
+
 // Run polls on an interval and watches quotes until ctx is cancelled.
 // Stop-losses are enforced from quotes, so pass the broker's tick stream for
 // every symbol that can hold a position.
+//
+// Two poll triggers run side by side: the interval ticker is the safety net
+// (heartbeat, kill switches, REST stop checks, deployments appearing), and
+// a boundary timer polls at each bar boundary plus BarBoundaryOffset so a
+// signal is acted on seconds after its bar closes instead of up to one
+// interval later. PollOnce itself is unchanged and stays sequential, so
+// aligning the trigger does not raise API concurrency.
 func (m *Manager) Run(ctx context.Context, interval time.Duration, quotes <-chan market.Tick) error {
 	m.mu.Lock()
 	m.defaults()
@@ -380,6 +468,33 @@ func (m *Manager) Run(ctx context.Context, interval time.Duration, quotes <-chan
 	m.announceStart()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+
+	boundaryTimer := time.NewTimer(time.Hour)
+	if !boundaryTimer.Stop() {
+		<-boundaryTimer.C
+	}
+	defer boundaryTimer.Stop()
+	var pendingBoundary time.Time
+	retries := 0
+	resetBoundary := func(d time.Duration) {
+		if !boundaryTimer.Stop() {
+			select {
+			case <-boundaryTimer.C:
+			default:
+			}
+		}
+		boundaryTimer.Reset(d)
+	}
+	scheduleBoundary := func() {
+		fire, boundary, ok := m.boundaryPlan(m.Now())
+		if !ok {
+			return
+		}
+		pendingBoundary, retries = boundary, 0
+		resetBoundary(time.Until(fire))
+	}
+	scheduleBoundary()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -387,6 +502,17 @@ func (m *Manager) Run(ctx context.Context, interval time.Duration, quotes <-chan
 		case <-ticker.C:
 			if err := m.PollOnce(ctx); err != nil {
 				m.Logf("trader: %v", err)
+			}
+			scheduleBoundary()
+		case <-boundaryTimer.C:
+			if err := m.PollOnce(ctx); err != nil {
+				m.Logf("trader: %v", err)
+			}
+			if retries < boundaryMaxRetries && !m.boundarySatisfied(pendingBoundary) {
+				retries++
+				resetBoundary(boundaryRetryInterval)
+			} else {
+				scheduleBoundary()
 			}
 		case tick, ok := <-quotes:
 			if !ok {
