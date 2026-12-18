@@ -53,10 +53,17 @@ const (
 )
 
 type Row struct {
-	Date              string            `json:"date"` // delivery date = nakane fixing day key
-	DayStatus         string            `json:"day_status"`
-	FetchedAt         string            `json:"fetched_at"`
-	KnownTime         string            `json:"known_time"`
+	Date      string `json:"date"` // delivery date = nakane fixing day key
+	DayStatus string `json:"day_status"`
+	FetchedAt string `json:"fetched_at"`
+	KnownTime string `json:"known_time"`
+	// Measurement-semantics stage 2 (2026-12-18 design). StoredAt is
+	// stamped by appendRow just before append+fsync; rows recorded
+	// before the change have no stored_at. PublishedAt is the CSV
+	// response Last-Modified time when the server sends one (the CSV
+	// itself carries no publication timestamp).
+	StoredAt          string            `json:"stored_at,omitempty"`
+	PublishedAt       string            `json:"published_at,omitempty"`
 	Source            string            `json:"source"`
 	DefinitionVersion string            `json:"definition_version"`
 	TokyoMeanYenKwh   *float64          `json:"tokyo_mean_yen_kwh"`
@@ -209,7 +216,13 @@ func fetchRow(ctx context.Context, delivery, now time.Time) (Row, error) {
 	if err != nil {
 		return Row{}, err
 	}
-	return buildRow(delivery, now, cur, prev), nil
+	row := buildRow(delivery, now, cur, prev)
+	if lm := resp.Header.Get("Last-Modified"); lm != "" {
+		if t, err := http.ParseTime(lm); err == nil {
+			row.PublishedAt = t.In(jst).Format(time.RFC3339)
+		}
+	}
+	return row, nil
 }
 
 func readRows(path string) ([]Row, error) {
@@ -250,12 +263,18 @@ func appendRow(path string, row Row, now time.Time) error {
 		return err
 	}
 	defer f.Close()
+	// Stamp stored_at just before append+fsync. The stamp-to-fsync
+	// gap is milliseconds; the 60s guard band in as-of reads absorbs
+	// it, so known_time = stored_at stays a safe claim.
+	row.StoredAt = time.Now().In(jst).Format(time.RFC3339)
 	enc, err := json.Marshal(row)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(append(enc, '\n'))
-	return err
+	if _, err := f.Write(append(enc, '\n')); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 func hasRow(rows []Row, date string) bool {

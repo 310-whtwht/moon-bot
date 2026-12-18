@@ -21,7 +21,17 @@ import (
 // JST (quiet hours), not near the 09:55 nakane window.
 var jst = time.FixedZone("JST", 9*60*60)
 
-const csvHeader = "recv_ms,server_ms,symbol,bid,ask,status\n"
+// csvHeader gained stored_ms in measurement-semantics stage 2
+// (2026-12-18 design): the epoch-ms time the row batch was written
+// and fsynced (stamped just before the flush; the 5s guard band in
+// as-of reads absorbs the stamp-to-fsync gap). Files recorded
+// before the change have only the first six columns; readers must
+// key on header names, not column positions.
+const csvHeader = "recv_ms,server_ms,symbol,bid,ask,status,stored_ms\n"
+
+// maxPending bounds the in-memory batch between flushes. The flush
+// ticker runs every second, so this only trips if flushing stalls.
+const maxPending = 8192
 
 // writer appends ticks to ticks-YYYYMMDD.csv (JST date). Past days are
 // gzipped in the background; retention and a total-size cap bound disk
@@ -35,6 +45,11 @@ type writer struct {
 	date string // JST date of the open file, YYYYMMDD
 	file *os.File
 	buf  *bufio.Writer
+
+	// pending holds formatted rows without stored_ms, stamped as one
+	// batch at flush time so stored_ms reflects persistence, not
+	// receipt.
+	pending []string
 
 	wg sync.WaitGroup // background gzip jobs
 }
@@ -59,7 +74,9 @@ func (w *writer) currentPath() string {
 	return w.pathFor(w.date)
 }
 
-// write appends one tick, rotating first if the JST date has changed.
+// write queues one tick for the next flush, rotating first if the
+// JST date has changed. Rows reach disk (with stored_ms stamped) at
+// flush, about once a second.
 func (w *writer) write(tick market.Tick, recv time.Time) error {
 	date := fileDate(recv)
 	if date != w.date {
@@ -67,11 +84,13 @@ func (w *writer) write(tick market.Tick, recv time.Time) error {
 			return err
 		}
 	}
-	_, err := fmt.Fprintf(w.buf, "%d,%d,%s,%s,%s,%s\n",
+	w.pending = append(w.pending, fmt.Sprintf("%d,%d,%s,%s,%s,%s",
 		recv.UnixMilli(), tick.Time.UnixMilli(), tick.Key.Symbol,
-		tick.Bid.String(), tick.Ask.String(), tick.Status)
-	if err != nil {
-		return fmt.Errorf("write tick: %w", err)
+		tick.Bid.String(), tick.Ask.String(), tick.Status))
+	if len(w.pending) >= maxPending {
+		if err := w.flush(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -106,11 +125,20 @@ func (w *writer) rotate(date string) error {
 	return nil
 }
 
-// flush pushes buffered rows to disk and fsyncs, bounding crash loss
-// to about one flush interval.
+// flush stamps pending rows with stored_ms, pushes them to disk and
+// fsyncs, bounding crash loss to about one flush interval.
 func (w *writer) flush() error {
 	if w.file == nil {
 		return nil
+	}
+	if len(w.pending) > 0 {
+		storedMs := time.Now().UnixMilli()
+		for _, line := range w.pending {
+			if _, err := fmt.Fprintf(w.buf, "%s,%d\n", line, storedMs); err != nil {
+				return fmt.Errorf("write tick: %w", err)
+			}
+		}
+		w.pending = w.pending[:0]
 	}
 	if err := w.buf.Flush(); err != nil {
 		return fmt.Errorf("flush: %w", err)

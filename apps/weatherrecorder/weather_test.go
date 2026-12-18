@@ -81,6 +81,14 @@ func TestFetchSnapshotWithFixtures(t *testing.T) {
 	if row.KnownTime != "2026-12-14T09:40:00+09:00" {
 		t.Fatalf("known_time=%q", row.KnownTime)
 	}
+	// published_at is the latest source report datetime
+	// (warning 06:00 > forecast 05:00 in the fixtures).
+	if row.PublishedAt != "2026-12-14T06:00:00+09:00" {
+		t.Fatalf("published_at=%q", row.PublishedAt)
+	}
+	if row.StoredAt != "" {
+		t.Fatalf("stored_at should be stamped at append, got %q", row.StoredAt)
+	}
 }
 
 func TestAppendRowRefusesBackfill(t *testing.T) {
@@ -99,5 +107,12 @@ func TestAppendRowRefusesBackfill(t *testing.T) {
 	b, _ := os.ReadFile(path)
 	if !strings.Contains(string(b), `"date":"2026-12-14"`) {
 		t.Fatalf("log=%s", b)
+	}
+	rows, err := readRows(path)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows=%v err=%v", rows, err)
+	}
+	if _, err := time.Parse(time.RFC3339, rows[0].StoredAt); err != nil {
+		t.Fatalf("stored_at=%q err=%v", rows[0].StoredAt, err)
 	}
 }

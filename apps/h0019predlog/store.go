@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // Append-only JSONL storage. The forward log (h0019_log.jsonl) is
@@ -20,6 +21,15 @@ type dailyCacheRow struct {
 }
 
 func appendJSONL(path string, row any) error {
+	// Measurement-semantics stage 2 (2026-12-18 design): forward-log
+	// rows (map form) carry stored_at, stamped just before
+	// append+fsync. The stamp-to-fsync gap is milliseconds; the 60s
+	// guard band in as-of reads absorbs it. Rows recorded before
+	// the change have no stored_at. The daily-mid cache (struct
+	// form) is operational data and is not stamped.
+	if m, ok := row.(map[string]any); ok {
+		m["stored_at"] = time.Now().In(jst).Format(time.RFC3339)
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}

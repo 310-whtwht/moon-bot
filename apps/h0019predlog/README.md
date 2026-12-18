@@ -73,6 +73,9 @@ mid は GMO 公開 5 分足の bid_open / ask_open 中値。母集団は全営�
   R が存在しない。別ソースで埋めない）。
 - `day_status`: 非公示日・予測欠落の説明行。消さない。
 
+全行に `stored_at`（追記+fsync直前の時刻、計測意味論段階2で追加、
+`schema_version` 2）が付く。切替前の行（`schema_version` 1）には無い。
+
 修正は superseding 行（`superseding: true` + 理由必須）。
 評価上の主予測は**その日付の最初の予測行**であり、superseding 行は
 監査用で主予測を置き換えない（後から良い予測に差し替える経路を

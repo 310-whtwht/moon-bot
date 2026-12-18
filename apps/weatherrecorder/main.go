@@ -77,12 +77,18 @@ func appendRow(path string, row Snapshot, now time.Time) error {
 		return err
 	}
 	defer f.Close()
+	// Stamp stored_at just before append+fsync. The stamp-to-fsync
+	// gap is milliseconds; the 60s guard band in as-of reads absorbs
+	// it, so known_time = stored_at stays a safe claim.
+	row.StoredAt = time.Now().In(jst).Format(time.RFC3339)
 	enc, err := json.Marshal(row)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(append(enc, '\n'))
-	return err
+	if _, err := f.Write(append(enc, '\n')); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 func hasRow(rows []Snapshot, date string) bool {

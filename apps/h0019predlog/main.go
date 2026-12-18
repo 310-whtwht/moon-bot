@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	schemaVersion = 1
+	schemaVersion = 2 // v2 adds stored_at (measurement-semantics stage 2)
 	modelVersion  = "h0019-ridge-v1"
 	hypothesisID  = "H-0019"
 	hypothesisRev = 1
