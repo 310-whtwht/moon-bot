@@ -191,6 +191,8 @@ r1 では H-0018 が合格しましたが、元の戦略が強いことによる
 | H-0028 TWSE外国人売買フロー | 外国人ネット買い（初版）で翌営業日USD/TWD変化の分布を条件付けできるか。符号は負で事前固定。遡及検証で候補発見済みのため前向き再現が採用条件。出口・スプレッド確認まで判定対象外（記録のみ） | 記録開始 2026-12-14（VM recorder.py twse）。詳細は [hypotheses/H-0028-twse-foreign-flow.yaml](hypotheses/H-0028-twse-foreign-flow.yaml) |
 
 | H-0029 フィックス複製（ECB・ロンドン16時・月末） | 仲値と同型のフィックス反転をECB・ロンドンへ複製できるか。USD/JPY主対象、符号はECB=-1・ロンドン=+1（JPY例外）で事前固定、月末は交互作用のみ。Stage 1遡及は棄却専用、最終判定は前向き240フィックス日＋コスト控除後。売買戦略候補だが検証前のため lab.py run の対象外 | 未実行。ティック記録で前向き実測可能。詳細は [hypotheses/H-0029-fix-replication.yaml](hypotheses/H-0029-fix-replication.yaml) |
+| H-0030 OCCTO広域予備率×仲値フロー | 前日17:50取得の翌日見通し版の予備率最小値（全ブロック・東京）で仲値の戻り R の分布を条件付けできるか。係数は負で事前固定し、主比較 M0b とゴトー日部分集合の符号一致で判定する前向きのみの検証。売買戦略ではないため lab.py run の対象外 | 記録開始 2026-12-16（VM recorder.py occto）。カード登録 2026-12-18 で試行1。詳細は [hypotheses/H-0030-occto-reserve-nakane.yaml](hypotheses/H-0030-occto-reserve-nakane.yaml) |
+| H-0031 発電用LNG週末在庫×仲値フロー | 週次公表の在庫水準と4週変化で仲値の戻り R の分布を条件付けできるか。係数は負で事前固定し、主比較 M0b で判定する前向きのみの検証。週次観測のため t 値は週クラスター補正必須、プーリングでは重み下げか別枠。売買戦略ではないため lab.py run の対象外 | 記録開始 2026-12-16（VM recorder.py lng）。カード登録 2026-12-18 で試行1。詳細は [hypotheses/H-0031-lng-stock-nakane.yaml](hypotheses/H-0031-lng-stock-nakane.yaml) |
 
 ## まだ無いもの
 
