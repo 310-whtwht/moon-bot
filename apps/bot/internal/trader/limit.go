@@ -64,11 +64,36 @@ func (r *Runner) placeLimit(ctx context.Context, tag string, order Order, tick m
 		r.markAck()
 	}
 	if errors.Is(err, broker.ErrUnknownResult) {
-		return r.unresolved(ctx, order, fmt.Errorf("%w: %v", errUnresolved, err))
+		return r.unresolved(ctx, order, "", fmt.Errorf("%w: %v", errUnresolved, err))
 	}
 	if err != nil {
 		r.notify("rejected", err.Error())
 		return r.store.MarkOrderRejected(ctx, order.ClientOrderID, err.Error())
+	}
+	if !ackKnown(ack.Status) {
+		return r.unresolved(ctx, order, ack.OrderID,
+			fmt.Errorf("%w: limit order %s answered with unrecognised status %q", errUnresolved, ack.OrderID, ack.Status))
+	}
+	if ackTerminal(ack.Status) {
+		// Already ended (expired/cancelled): collect any fill it made,
+		// otherwise it is a definite rejection, not a waiting entry.
+		execs, execErr := r.broker.Executions(ctx, ack.OrderID)
+		switch {
+		case execErr != nil:
+			return r.unresolved(ctx, order, ack.OrderID,
+				fmt.Errorf("%w: limit order %s ended %s but its fills could not be read: %v", errUnresolved, ack.OrderID, ack.Status, execErr))
+		case len(execs) == 0:
+			msg := fmt.Sprintf("limit order %s ended %s without a fill", ack.OrderID, ack.Status)
+			r.notify("rejected", msg)
+			return r.store.MarkOrderRejected(ctx, order.ClientOrderID, msg)
+		default:
+			r.working = &workingEntry{
+				order: order, brokerOrderID: ack.OrderID, tag: tag, side: order.Side, limit: limit,
+				stopDistance: stopDistance, reason: reason, wait: wait, deadline: r.now().Add(wait),
+				decision: r.decision,
+			}
+			return r.fillWorking(ctx, execs, true)
+		}
 	}
 	if err := r.store.MarkOrderWorking(ctx, order.ClientOrderID, ack.OrderID, limit, plannedStop); err != nil {
 		// Still tracked in memory, so the wait below resolves it; a restart
@@ -221,7 +246,7 @@ func (r *Runner) fillWorking(ctx context.Context, execs []broker.Execution, rema
 func (r *Runner) abandonWorking(ctx context.Context, cause error) error {
 	w := r.working
 	r.working = nil
-	return r.unresolved(ctx, w.order, cause)
+	return r.unresolved(ctx, w.order, w.brokerOrderID, cause)
 }
 
 // withdrawLeftoverOrders runs once at start-up: limit entries that were
@@ -247,10 +272,10 @@ func (r *Runner) withdrawLeftoverOrders(ctx context.Context) {
 		case err == nil && len(execs) > 0:
 			// The position exists at the broker but not here: the
 			// reconciliation that follows halts new entries on seeing it.
-			_ = r.store.MarkOrderUnknown(ctx, o.ClientOrderID, "filled while the bot was not running")
+			_ = r.store.MarkOrderUnknown(ctx, o.ClientOrderID, o.BrokerOrderID, "filled while the bot was not running")
 			r.notify("error", fmt.Sprintf("指値注文 %s が bot の停止中に約定していました。建玉をブローカーの画面で確認してください", o.BrokerOrderID))
 		default:
-			_ = r.store.MarkOrderUnknown(ctx, o.ClientOrderID, fmt.Sprintf("state at start-up unknown (cancel: %v, fills: %v)", cancelErr, err))
+			_ = r.store.MarkOrderUnknown(ctx, o.ClientOrderID, o.BrokerOrderID, fmt.Sprintf("state at start-up unknown (cancel: %v, fills: %v)", cancelErr, err))
 			r.notify("error", fmt.Sprintf("前回の稼働で残った指値注文 %s の状態を確認できません。ブローカーの画面で確認してください", o.BrokerOrderID))
 		}
 	}

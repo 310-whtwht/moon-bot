@@ -256,3 +256,110 @@ func (o onlyDeployment) Deployments(ctx context.Context) ([]Deployment, error) {
 	}
 	return out, nil
 }
+
+// TestMySQLStore_OrderIntentPhaseA covers the Phase A store behaviour on a
+// migrated database (including migration 021): recording a fill twice keeps
+// one trade row, a partial fill completed later updates that row, and
+// unresolved orders are listed for the entry block. Skipped without
+// MOONBOT_TEST_DSN, like the end-to-end test above.
+func TestMySQLStore_OrderIntentPhaseA(t *testing.T) {
+	dsn := os.Getenv("MOONBOT_TEST_DSN")
+	if dsn == "" {
+		t.Skip("MOONBOT_TEST_DSN not set")
+	}
+	db, err := sql.Open("mysql", dsn)
+	require.NoError(t, err)
+	defer db.Close()
+	ctx := context.Background()
+	store := &MySQLStore{DB: db}
+
+	const (
+		deployID = "e2e00000-0000-0000-0000-0000000000a1"
+		account  = "e2e-phase-a"
+	)
+	cleanup := func() {
+		for _, q := range []string{
+			`DELETE FROM trades WHERE account_id = '` + account + `'`,
+			`DELETE FROM orders WHERE account_id = '` + account + `'`,
+		} {
+			_, err := db.ExecContext(ctx, q)
+			require.NoError(t, err)
+		}
+	}
+	cleanup()
+	defer cleanup()
+
+	mkOrder := func(clientID string) Order {
+		return Order{ClientOrderID: clientID, DeploymentID: deployID, Broker: "paper", AccountID: account,
+			Symbol: "USD_JPY", Side: broker.SideBuy, SettleType: "open", Units: d("100")}
+	}
+	tradeCount := func(clientID string) int {
+		var n int
+		require.NoError(t, db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM trades t JOIN orders o ON o.id = t.order_id WHERE o.client_order_id = ?`,
+			clientID).Scan(&n))
+		return n
+	}
+
+	// The same fill recorded twice is one trade row.
+	order := mkOrder("phase-a-filled")
+	_, err = store.CreateOrder(ctx, order)
+	require.NoError(t, err)
+	fill := Fill{BrokerOrderID: "b-1", BrokerPositionID: "p-1", Size: d("100"), Price: d("150.01"), At: t0}
+	require.NoError(t, store.MarkOrderFilled(ctx, order, fill))
+	require.NoError(t, store.MarkOrderFilled(ctx, order, fill))
+	assert.Equal(t, 1, tradeCount("phase-a-filled"))
+
+	// A partial fill, then the total: still one row, updated to the total,
+	// and the order leaves the unresolved list only once filled.
+	partialOrder := mkOrder("phase-a-partial")
+	_, err = store.CreateOrder(ctx, partialOrder)
+	require.NoError(t, err)
+	partial := fill
+	partial.Size = d("40")
+	require.NoError(t, store.MarkOrderPartial(ctx, partialOrder, partial, "remainder unaccounted for"))
+	assert.Equal(t, 1, tradeCount("phase-a-partial"))
+
+	unresolved, err := store.UnresolvedOrders(ctx, "paper", account)
+	require.NoError(t, err)
+	require.Len(t, unresolved, 1)
+	assert.Equal(t, "phase-a-partial", unresolved[0].ClientOrderID)
+	assert.Equal(t, "partial", unresolved[0].Status)
+	assert.Equal(t, "40", unresolved[0].FilledQuantity.String())
+
+	require.NoError(t, store.MarkOrderFilled(ctx, partialOrder, fill))
+	assert.Equal(t, 1, tradeCount("phase-a-partial"))
+	var qty string
+	require.NoError(t, db.QueryRowContext(ctx, `
+SELECT t.quantity FROM trades t JOIN orders o ON o.id = t.order_id WHERE o.client_order_id = 'phase-a-partial'`).Scan(&qty))
+	assert.Equal(t, "100.00000000", qty)
+
+	// Pending and unknown orders are unresolved; a working limit entry and
+	// an API-created row (no deployment) are not.
+	pending := mkOrder("phase-a-pending")
+	_, err = store.CreateOrder(ctx, pending)
+	require.NoError(t, err)
+	unknown := mkOrder("phase-a-unknown")
+	_, err = store.CreateOrder(ctx, unknown)
+	require.NoError(t, err)
+	require.NoError(t, store.MarkOrderUnknown(ctx, "phase-a-unknown", "b-unknown", "answer lost"))
+	working := mkOrder("phase-a-working")
+	_, err = store.CreateOrder(ctx, working)
+	require.NoError(t, err)
+	require.NoError(t, store.MarkOrderWorking(ctx, "phase-a-working", "b-working", d("150.000"), d("149.000")))
+	_, err = db.ExecContext(ctx, `
+INSERT INTO orders (id, client_order_id, broker, account_id, symbol, side, order_type, quantity, status)
+VALUES (UUID(), 'phase-a-api', 'paper', ?, 'USD_JPY', 'buy', 'market', 100, 'pending')`, account)
+	require.NoError(t, err)
+
+	unresolved, err = store.UnresolvedOrders(ctx, "paper", account)
+	require.NoError(t, err)
+	var ids []string
+	for _, u := range unresolved {
+		ids = append(ids, u.ClientOrderID+":"+u.Status)
+		if u.ClientOrderID == "phase-a-unknown" {
+			assert.Equal(t, "b-unknown", u.BrokerOrderID, "the broker order ID is kept for re-lookup")
+		}
+	}
+	assert.ElementsMatch(t, []string{"phase-a-pending:pending", "phase-a-unknown:submitted"}, ids)
+}

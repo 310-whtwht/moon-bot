@@ -210,7 +210,21 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'market', ?, ?, 'pending', ?, ?, ?)`,
 }
 
 // MarkOrderFilled updates the order and records the trade in one transaction.
+// It is idempotent: trades has a unique key on order_id (migration 021), and
+// the insert upserts, so recording the same fill twice keeps one trade row
+// and recording a larger total (a partial fill completed) updates that row.
 func (s *MySQLStore) MarkOrderFilled(ctx context.Context, o Order, f Fill) error {
+	return s.recordFill(ctx, o, f, "filled", "")
+}
+
+// MarkOrderPartial records a partial fill: the order stays unresolved
+// (status 'partial') until the remainder is accounted for, and the partial
+// fill is kept as the order's single trade row.
+func (s *MySQLStore) MarkOrderPartial(ctx context.Context, o Order, f Fill, reason string) error {
+	return s.recordFill(ctx, o, f, "partial", reason)
+}
+
+func (s *MySQLStore) recordFill(ctx context.Context, o Order, f Fill, status, reason string) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -218,25 +232,33 @@ func (s *MySQLStore) MarkOrderFilled(ctx context.Context, o Order, f Fill) error
 	defer tx.Rollback()
 
 	var orderID string
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM orders WHERE client_order_id = ?`, o.ClientOrderID).Scan(&orderID); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM orders WHERE client_order_id = ? FOR UPDATE`, o.ClientOrderID).Scan(&orderID); err != nil {
 		return fmt.Errorf("find order %s: %w", o.ClientOrderID, err)
 	}
 	positionID := f.BrokerPositionID
 	if positionID == "" {
 		positionID = o.BrokerPositionID
 	}
+	filled := f.Size
+	if filled.IsZero() {
+		filled = o.Units
+	}
 	if _, err := tx.ExecContext(ctx, `
-UPDATE orders SET status = 'filled', filled_quantity = ?, avg_fill_price = ?, commission = ?,
-  broker_order_id = ?, broker_position_id = ?, updated_at = ?
+UPDATE orders SET status = ?, filled_quantity = ?, avg_fill_price = ?, commission = ?,
+  broker_order_id = COALESCE(NULLIF(?, ''), broker_order_id), broker_position_id = ?,
+  error_message = ?, updated_at = ?
 WHERE id = ?`,
-		o.Units.String(), f.Price.String(), f.Fee.String(), f.BrokerOrderID, nullable(positionID), time.Now().UTC(), orderID); err != nil {
+		status, filled.String(), f.Price.String(), f.Fee.String(), f.BrokerOrderID,
+		nullable(positionID), nullable(reason), time.Now().UTC(), orderID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO trades (id, order_id, broker, account_id, strategy_id, symbol, side, quantity, price, commission, broker_trade_id, trade_time)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON DUPLICATE KEY UPDATE quantity = VALUES(quantity), price = VALUES(price),
+  commission = VALUES(commission), broker_trade_id = VALUES(broker_trade_id), trade_time = VALUES(trade_time)`,
 		uuid.NewString(), orderID, o.Broker, o.AccountID, nullable(o.StrategyID), o.Symbol, sideToDB(o.Side),
-		o.Units.String(), f.Price.String(), f.Fee.String(), f.BrokerOrderID, f.At.UTC()); err != nil {
+		filled.String(), f.Price.String(), f.Fee.String(), f.BrokerOrderID, f.At.UTC()); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -289,11 +311,53 @@ WHERE deployment_id = ? AND status = 'submitted' AND order_type = 'limit'
 }
 
 // MarkOrderUnknown keeps the order as 'submitted' (sent, outcome unknown) with the reason.
-func (s *MySQLStore) MarkOrderUnknown(ctx context.Context, clientOrderID, reason string) error {
-	_, err := s.DB.ExecContext(ctx,
-		`UPDATE orders SET status = 'submitted', error_message = ?, updated_at = ? WHERE client_order_id = ?`,
-		"outcome unknown: "+reason, time.Now().UTC(), clientOrderID)
+func (s *MySQLStore) MarkOrderUnknown(ctx context.Context, clientOrderID, brokerOrderID, reason string) error {
+	_, err := s.DB.ExecContext(ctx, `
+UPDATE orders SET status = 'submitted', error_message = ?,
+  broker_order_id = COALESCE(NULLIF(?, ''), broker_order_id), updated_at = ?
+WHERE client_order_id = ?`,
+		"outcome unknown: "+reason, brokerOrderID, time.Now().UTC(), clientOrderID)
 	return err
+}
+
+// UnresolvedOrders returns the account's bot orders whose outcome is not
+// settled: pending (recorded, never confirmed sent or answered), submitted
+// with an error message (sent, outcome unknown) and partial. A submitted
+// limit order without an error message is a tracked working entry, not
+// unresolved. Rows without a deployment were created through the API, never
+// sent to a broker, and do not count.
+func (s *MySQLStore) UnresolvedOrders(ctx context.Context, brokerName, accountID string) ([]UnresolvedOrder, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+SELECT client_order_id, deployment_id, broker, account_id, strategy_id, strategy_version_id,
+  symbol, side, COALESCE(settle_type, ''), quantity, broker_position_id, status,
+  COALESCE(broker_order_id, ''), filled_quantity, COALESCE(error_message, '')
+FROM orders
+WHERE broker = ? AND account_id = ? AND deployment_id IS NOT NULL
+  AND (status IN ('pending', 'partial') OR (status = 'submitted' AND error_message IS NOT NULL))
+ORDER BY created_at, id`, brokerName, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []UnresolvedOrder
+	for rows.Next() {
+		var u UnresolvedOrder
+		var deploymentID, strategyID, versionID, positionID sql.NullString
+		var side string
+		var filled decimal.NullDecimal
+		if err := rows.Scan(&u.ClientOrderID, &deploymentID, &u.Broker, &u.AccountID, &strategyID, &versionID,
+			&u.Symbol, &side, &u.SettleType, &u.Units, &positionID, &u.Status,
+			&u.BrokerOrderID, &filled, &u.Reason); err != nil {
+			return nil, err
+		}
+		u.DeploymentID, u.StrategyID, u.StrategyVersionID = deploymentID.String, strategyID.String, versionID.String
+		u.BrokerPositionID = positionID.String
+		u.Side = sideFromDB(side)
+		u.FilledQuantity = filled.Decimal
+		out = append(out, u)
+	}
+	return out, rows.Err()
 }
 
 func (s *MySQLStore) InsertPosition(ctx context.Context, p Position) error {
