@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"time"
 
@@ -41,6 +42,10 @@ type TraderConfig struct {
 	// LiveMinPaperTrades: closed paper trades a strategy version needs on a
 	// symbol before a real-money broker takes its entries (0 turns it off).
 	LiveMinPaperTrades int
+	// CodeRevision is the git revision of the running code, recorded on
+	// each strategy session for replay (MOON_BOT_GIT_COMMIT, else the
+	// build's vcs stamp, else "unknown"). Never guessed.
+	CodeRevision string
 }
 
 // LiveTrading reports whether the real-money broker may be connected, and if
@@ -120,6 +125,7 @@ func Load() *Config {
 			BrokerMode:          getEnv("BROKER_MODE", "paper"),
 			LiveConfirm:         getEnv("LIVE_CONFIRM", ""),
 			LiveMinPaperTrades:  int(getFloat("LIVE_MIN_PAPER_TRADES", 30)),
+			CodeRevision:        codeRevision(),
 			// Defaults are deliberately small (Phase 6 starts at 100 units).
 			AccountLimits: risk.Limits{
 				MaxUnitsPerPosition: getFloat("RISK_ACCOUNT_MAX_UNITS", 1000),
@@ -191,4 +197,22 @@ func getOffsetDuration(key string, defaultValue time.Duration) time.Duration {
 		return defaultValue
 	}
 	return v
+}
+
+// codeRevision reports the git revision of the running code for replay
+// recording: MOON_BOT_GIT_COMMIT when the deployment stamps it in (the
+// same value the image label carries), else the Go build's vcs stamp,
+// else "unknown".
+func codeRevision() string {
+	if v := os.Getenv("MOON_BOT_GIT_COMMIT"); v != "" {
+		return v
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "vcs.revision" && setting.Value != "" {
+				return setting.Value
+			}
+		}
+	}
+	return "unknown"
 }

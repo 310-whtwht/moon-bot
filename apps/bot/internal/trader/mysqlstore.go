@@ -523,3 +523,40 @@ ON DUPLICATE KEY UPDATE close = VALUES(close), action = VALUES(action), holding 
 		nullableTime(d.AckAt), nullableTime(d.FilledAt))
 	return err
 }
+
+// RecordSession appends one strategy session's start conditions (migration
+// 022). Insert only: sessions are never updated.
+func (s *MySQLStore) RecordSession(ctx context.Context, sess StrategySession) error {
+	_, err := s.DB.ExecContext(ctx, `
+INSERT INTO strategy_sessions (id, deployment_id, started_at, reason, strategy_version_id,
+  strategy_type, params_json, script, script_sha256, warmup_first_bar, warmup_last_bar,
+  warmup_bars, warmup_json, warmup_hash, code_revision, config_json, config_hash)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.DeploymentID, sess.StartedAt.UTC(), sess.Reason, sess.StrategyVersionID,
+		sess.StrategyType, sess.ParamsJSON, sess.Script, sess.ScriptSHA256,
+		nullableTime(sess.WarmupFirstBar), nullableTime(sess.WarmupLastBar),
+		sess.WarmupBars, sess.WarmupJSON, sess.WarmupHash, sess.CodeRevision,
+		sess.ConfigJSON, sess.ConfigHash)
+	return err
+}
+
+// RecordDecision appends one judged bar's replay record (migration 022).
+// Insert only: a re-judged bar is a new row.
+func (s *MySQLStore) RecordDecision(ctx context.Context, d DecisionRecord) error {
+	var gateJSON any
+	if d.GateJSON != "" {
+		gateJSON = d.GateJSON
+	}
+	_, err := s.DB.ExecContext(ctx, `
+INSERT INTO decision_log (deployment_id, session_id, bar_time, decided_at, action,
+  intent_class, intent_reason, client_order_id, input_json, gate_json, result_json,
+  input_hash, config_hash, result_hash, recorded_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.DeploymentID, d.SessionID, d.BarTime.UTC(), d.DecidedAt.UTC(), d.Action,
+		d.IntentClass, truncateRunes(d.IntentReason, 255), d.ClientOrderID,
+		d.InputJSON, gateJSON, d.ResultJSON,
+		d.InputHash, d.ConfigHash, d.ResultHash, d.RecordedAt.UTC())
+	return err
+}
+
+var _ ReplayRecorder = (*MySQLStore)(nil)
