@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -56,9 +57,17 @@ func TestWriteAndRotate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := csvHeader + "1797209700123,1797209700123,USD_JPY,161.315,161.481,OPEN\n"
-	if string(body) != want {
-		t.Errorf("day1 content:\ngot  %q\nwant %q", body, want)
+	lines := strings.Split(strings.TrimRight(string(body), "\n"), "\n")
+	if len(lines) != 2 || lines[0]+"\n" != csvHeader {
+		t.Fatalf("day1 content: %q", body)
+	}
+	fields := strings.Split(lines[1], ",")
+	if len(fields) != 7 || strings.Join(fields[:6], ",") != "1797209700123,1797209700123,USD_JPY,161.315,161.481,OPEN" {
+		t.Errorf("day1 row fields: %q", lines[1])
+	}
+	storedMs, err := strconv.ParseInt(fields[6], 10, 64)
+	if err != nil || storedMs < 1797209700123 {
+		t.Errorf("stored_ms=%q err=%v, want >= recv_ms", fields[6], err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "ticks-20261214.csv")); !os.IsNotExist(err) {
 		t.Errorf("raw day1 file should be removed after compression")
@@ -151,5 +160,50 @@ func TestMaintainRetentionAndCap(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, kept)); err != nil {
 			t.Errorf("%s should exist: %v", kept, err)
 		}
+	}
+}
+
+// Rows are stamped with stored_ms at flush time, not at receipt:
+// before flush nothing is on disk, after flush stored_ms >= recv_ms.
+func TestStoredMsStampedAtFlush(t *testing.T) {
+	dir := t.TempDir()
+	w, err := newWriter(dir, 730, 50<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recv := time.Now().In(jst).Add(-2 * time.Second)
+	if err := w.write(testTick("USD_JPY", "161.300", "161.310", recv), recv); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "ticks-"+fileDate(recv)+".csv")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "USD_JPY") {
+		t.Errorf("row on disk before flush: %q", raw)
+	}
+	if err := w.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("content: %q", raw)
+	}
+	fields := strings.Split(lines[1], ",")
+	if len(fields) != 7 {
+		t.Fatalf("fields: %q", lines[1])
+	}
+	recvMs, _ := strconv.ParseInt(fields[0], 10, 64)
+	storedMs, err := strconv.ParseInt(fields[6], 10, 64)
+	if err != nil || storedMs < recvMs+1500 {
+		t.Errorf("recv_ms=%d stored_ms=%d err=%v, want stored about 2s after recv", recvMs, storedMs, err)
 	}
 }

@@ -253,3 +253,33 @@ func TestFallbackWhenNoTraining(t *testing.T) {
 		t.Errorf("snapshot missing even in fallback")
 	}
 }
+
+// Forward-log rows carry stored_at stamped at append time
+// (measurement-semantics stage 2); the cache struct form does not.
+func TestAppendJSONLStampsStoredAt(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "h0019_log.jsonl")
+	row := map[string]any{"type": "day_status", "date": "2026-12-18"}
+	if err := appendJSONL(logPath, row); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := readLog(logPath)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows=%v err=%v", rows, err)
+	}
+	stored, _ := rows[0]["stored_at"].(string)
+	if _, err := time.Parse(time.RFC3339, stored); err != nil {
+		t.Fatalf("stored_at=%q err=%v", stored, err)
+	}
+	cachePath := filepath.Join(dir, "daily_cache.jsonl")
+	if err := appendJSONL(cachePath, dailyCacheRow{Date: "2026-12-18", Status: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	cache, err := readLog(cachePath)
+	if err != nil || len(cache) != 1 {
+		t.Fatalf("cache=%v err=%v", cache, err)
+	}
+	if _, ok := cache[0]["stored_at"]; ok {
+		t.Errorf("cache row should not carry stored_at: %v", cache[0])
+	}
+}

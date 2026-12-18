@@ -60,7 +60,15 @@ func TestAppendRefusesPast(t *testing.T) {
 		t.Fatal("want refusal for past date")
 	}
 	row.Date = "2026-12-14"
-	if err := appendRow(t.TempDir()+"/log.jsonl", row, now); err != nil {
+	path := t.TempDir() + "/log.jsonl"
+	if err := appendRow(path, row, now); err != nil {
 		t.Fatalf("tomorrow should append: %v", err)
+	}
+	rows, err := readRows(path)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows=%v err=%v", rows, err)
+	}
+	if _, err := time.Parse(time.RFC3339, rows[0].StoredAt); err != nil {
+		t.Fatalf("stored_at=%q err=%v", rows[0].StoredAt, err)
 	}
 }

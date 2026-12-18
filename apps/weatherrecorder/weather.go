@@ -43,10 +43,16 @@ type Snapshot struct {
 	Date              string `json:"date"` // JST YYYY-MM-DD, join key with H-0019 log
 	CandidateID       string `json:"candidate_id"`
 	DefinitionVersion int    `json:"definition_version"`
-	FetchedAt         string `json:"fetched_at"`       // RFC3339 JST
-	KnownTime         string `json:"known_time"`       // = FetchedAt; all inputs published before fetch
-	Status            string `json:"status,omitempty"` // day_status only: "missed"
-	Reason            string `json:"reason,omitempty"`
+	FetchedAt         string `json:"fetched_at"` // RFC3339 JST
+	KnownTime         string `json:"known_time"` // = FetchedAt; all inputs published before fetch
+	// Measurement-semantics stage 2 (2026-12-18 design). StoredAt is
+	// stamped by appendRow just before append+fsync; rows recorded
+	// before the change have no stored_at. PublishedAt is the latest
+	// JMA report datetime among the sources in this snapshot.
+	StoredAt    string `json:"stored_at,omitempty"`
+	PublishedAt string `json:"published_at,omitempty"`
+	Status      string `json:"status,omitempty"` // day_status only: "missed"
+	Reason      string `json:"reason,omitempty"`
 
 	// Primary features (H-0023 card, definition v1). Do not add or
 	// redefine without a card revision + new trial.
@@ -287,8 +293,29 @@ func (f *fetcher) fetchSnapshot(ctx context.Context, date string, now time.Time)
 			}
 		}
 	}
+	s.PublishedAt = latestReportTime(s.ForecastReport, s.WarningReport)
 	if len(s.Missing) == 0 {
 		s.Missing = nil
 	}
 	return s
+}
+
+// latestReportTime returns the later of two RFC3339 report
+// datetimes, or the parseable one, or "" if neither parses.
+func latestReportTime(a, b string) string {
+	ta, ea := time.Parse(time.RFC3339, a)
+	tb, eb := time.Parse(time.RFC3339, b)
+	switch {
+	case ea == nil && eb == nil:
+		if tb.After(ta) {
+			return b
+		}
+		return a
+	case ea == nil:
+		return a
+	case eb == nil:
+		return b
+	default:
+		return ""
+	}
 }
