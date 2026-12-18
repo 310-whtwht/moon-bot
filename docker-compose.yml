@@ -36,6 +36,11 @@ services:
     build:
       context: .
       dockerfile: apps/api/Dockerfile
+      args:
+        # Source provenance baked into image labels; see
+        # docs/build-provenance.md. Unset stays "unknown".
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+        GIT_DIRTY: ${GIT_DIRTY:-unknown}
     container_name: moomoo_api
     restart: unless-stopped
     ports:
@@ -66,6 +71,11 @@ services:
     build:
       context: .
       dockerfile: apps/bot/Dockerfile
+      args:
+        # Source provenance baked into image labels; see
+        # docs/build-provenance.md. Unset stays "unknown".
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+        GIT_DIRTY: ${GIT_DIRTY:-unknown}
     container_name: moomoo_bot
     environment:
       - DB_HOST=mysql

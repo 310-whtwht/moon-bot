@@ -3,7 +3,9 @@
 # starting/stopping it can never recreate or disturb the Paper bot
 # stack or the tick recorder.
 #
-#   docker compose -f docker-compose.h0019predlog.yml up -d --build
+#   GIT_COMMIT=$(git rev-parse HEAD) \
+#   GIT_DIRTY=$([ -n "$(git status --porcelain)" ] && echo true || echo false) \
+#     docker compose -f docker-compose.h0019predlog.yml up -d --build
 #   docker compose -f docker-compose.h0019predlog.yml logs -f
 #
 # Data lands in ${H0019_DATA_DIR:-./h0019-data} on the host:
@@ -16,6 +18,11 @@ services:
     build:
       context: .
       dockerfile: apps/h0019predlog/Dockerfile
+      args:
+        # Source provenance baked into image labels; see
+        # docs/build-provenance.md. Unset stays "unknown".
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+        GIT_DIRTY: ${GIT_DIRTY:-unknown}
     image: moon-bot-h0019predlog
     container_name: moomoo_h0019predlog
     restart: unless-stopped

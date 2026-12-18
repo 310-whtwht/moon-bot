@@ -2,7 +2,9 @@
 # docker-compose.yml so starting/stopping it can never recreate or
 # disturb the Paper bot stack (mysql/redis/api/bot).
 #
-#   docker compose -f docker-compose.tickrecorder.yml up -d --build
+#   GIT_COMMIT=$(git rev-parse HEAD) \
+#   GIT_DIRTY=$([ -n "$(git status --porcelain)" ] && echo true || echo false) \
+#     docker compose -f docker-compose.tickrecorder.yml up -d --build
 #   docker compose -f docker-compose.tickrecorder.yml logs -f
 #
 # Data lands in ${TICK_DATA_DIR:-./tick-data} on the host.
@@ -13,6 +15,11 @@ services:
     build:
       context: .
       dockerfile: apps/tickrecorder/Dockerfile
+      args:
+        # Source provenance baked into image labels; see
+        # docs/build-provenance.md. Unset stays "unknown".
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+        GIT_DIRTY: ${GIT_DIRTY:-unknown}
     image: moon-bot-tickrecorder
     container_name: moomoo_tickrecorder
     restart: unless-stopped
