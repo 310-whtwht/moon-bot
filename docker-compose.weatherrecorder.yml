@@ -2,7 +2,9 @@
 # other compose files so starting/stopping it can never disturb the
 # Paper bot, tick recorder, or H-0019 prediction log.
 #
-#   docker compose -f docker-compose.weatherrecorder.yml up -d --build
+#   GIT_COMMIT=$(git rev-parse HEAD) \
+#   GIT_DIRTY=$([ -n "$(git status --porcelain)" ] && echo true || echo false) \
+#     docker compose -f docker-compose.weatherrecorder.yml up -d --build
 #   docker compose -f docker-compose.weatherrecorder.yml logs -f
 #
 # Data lands in ${WEATHER_DATA_DIR:-./weather-data} on the host:
@@ -15,6 +17,11 @@ services:
     build:
       context: .
       dockerfile: apps/weatherrecorder/Dockerfile
+      args:
+        # Source provenance baked into image labels; see
+        # docs/build-provenance.md. Unset stays "unknown".
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+        GIT_DIRTY: ${GIT_DIRTY:-unknown}
     image: moon-bot-weatherrecorder
     container_name: moomoo_weatherrecorder
     restart: unless-stopped
