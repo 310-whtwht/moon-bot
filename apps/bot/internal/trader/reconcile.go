@@ -38,6 +38,11 @@ func (r *Runner) reconcile(ctx context.Context) error {
 func (r *Runner) reconcileWith(ctx context.Context, maintainStop bool) error {
 	r.lastReconcile = r.now()
 
+	// Unresolved orders are re-looked-up on every reconciliation, so an
+	// unknown outcome is chased until it settles (and a close that did
+	// execute is settled before positions are compared below).
+	r.resolveUnresolved(ctx)
+
 	positions, err := r.broker.OpenPositions(ctx, r.dep.Symbol)
 	if err != nil {
 		return fmt.Errorf("reconcile: %w", err)
@@ -122,15 +127,24 @@ func (r *Runner) withoutOthers(ctx context.Context, positions []broker.Position)
 	return out, nil
 }
 
-// mismatch halts new entries on the broker and reports once per distinct problem.
+// mismatch halts new entries on the broker and reports once per distinct
+// problem. The halt itself is re-applied on every reconciliation while the
+// mismatch continues: releasing the kill switch by hand does not resume
+// entries past a mismatch that is still there.
 func (r *Runner) mismatch(ctx context.Context, reason string) {
-	if reason == r.lastMismatch {
-		return
+	// If entries were allowed again (the switch was released by hand) while
+	// the same mismatch continues, this halt is news again.
+	released := false
+	if reason == r.lastMismatch && r.halt != nil {
+		released, _ = r.guard.EntriesAllowed(ctx, r.dep.Broker)
 	}
-	r.lastMismatch = reason
 	if r.halt != nil {
 		r.halt(ctx, r.dep.Broker, "建玉の不一致: "+reason)
 	}
+	if reason == r.lastMismatch && !released {
+		return
+	}
+	r.lastMismatch = reason
 	r.notify("error", "建玉の不一致を検出し、新規発注を停止しました: "+reason+"。ブローカーの画面で確認してください")
 }
 
@@ -234,6 +248,16 @@ func (r *Runner) placeProtectiveStop(ctx context.Context, pos *Position) {
 		pos.StopOrderID = ""
 		r.notify("error", fmt.Sprintf("ブローカーに逆指値（%s）を置けませんでした: %v。bot 側の監視だけで損切りします",
 			pos.StopPrice.String(), err))
+		return
+	}
+	if ackTerminal(ack.Status) || !ackKnown(ack.Status) || ack.Status == "EXECUTED" {
+		// Not a working stop: it already ended (or its state cannot be
+		// trusted), so do not record it as protection. Reconciliation
+		// settles the position if the stop executed, and places a new
+		// stop if the position is still there.
+		pos.StopOrderID = ""
+		r.notify("error", fmt.Sprintf("ブローカーの逆指値（%s）は有効ではありません（状態 %s）。bot 側の監視だけで損切りします",
+			pos.StopPrice.String(), ack.Status))
 		return
 	}
 	pos.StopOrderID = ack.OrderID

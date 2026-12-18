@@ -119,8 +119,11 @@ type Runner struct {
 
 	lastReconcile time.Time
 	lastMismatch  string // the mismatch already reported, to avoid repeating it
-	tickSize      decimal.Decimal
-	tickLoaded    bool
+	// unresolvedNotified is the last unresolved state reported per order, so
+	// periodic re-lookups do not repeat the same notice.
+	unresolvedNotified map[string]map[string]bool
+	tickSize           decimal.Decimal
+	tickLoaded         bool
 }
 
 // SetDeployment updates the deployment settings (e.g. enabled flag).
@@ -158,6 +161,7 @@ func (r *Runner) Poll(ctx context.Context) error {
 		}
 		r.pos, r.loaded = pos, true
 		r.withdrawLeftoverOrders(ctx)
+		r.scanUnresolvedAtStartUp(ctx)
 	}
 	if err := r.checkWorking(ctx, false); err != nil {
 		return err
@@ -539,6 +543,12 @@ func (r *Runner) open(ctx context.Context, tag string, side broker.Side, stopDis
 		r.notify("skipped", "entry blocked: "+why)
 		return nil
 	}
+	// An unresolved order on the account blocks new entries even after the
+	// kill switch is released. Exits never pass through here.
+	if blocked, why := r.entriesBlockedByUnresolved(ctx); blocked {
+		r.notify("skipped", why)
+		return nil
+	}
 	if stopDistance <= 0 {
 		r.notify("skipped", "entry without a valid stop-loss was refused")
 		return nil
@@ -607,8 +617,11 @@ func (r *Runner) open(ctx context.Context, tag string, side broker.Side, stopDis
 			Type: broker.OrderMarket, Size: order.Units, StrategyVersionID: r.version.ID,
 		})
 	})
+	if errors.Is(err, errPartialFill) {
+		return r.openPartial(ctx, order, fill, side, tick, stopDistance, reason, err)
+	}
 	if errors.Is(err, errUnresolved) {
-		return r.unresolved(ctx, order, err)
+		return r.unresolved(ctx, order, fill.BrokerOrderID, err)
 	}
 	if err != nil {
 		r.notify("rejected", err.Error())
@@ -696,38 +709,145 @@ func (r *Runner) checkRisk(ctx context.Context, price decimal.Decimal) error {
 // errUnresolved: the order was sent but nobody can tell whether it executed.
 var errUnresolved = errors.New("order outcome could not be determined")
 
+// errPartialFill: part of the order filled and the remainder is not (yet)
+// accounted for. The fill that did happen is returned with it.
+var errPartialFill = errors.New("order partially filled")
+
+// Order statuses a broker can report on an acknowledgement (GMO's set; the
+// paper broker reports the same words).
+func ackTerminal(status string) bool { return status == "CANCELED" || status == "EXPIRED" }
+
+func ackKnown(status string) bool {
+	switch status {
+	case "", "WAITING", "ORDERED", "MODIFYING", "EXECUTED", "CANCELED", "EXPIRED":
+		return true
+	}
+	return false
+}
+
 // send places an order and collects its fill.
 //
 // A real broker reports fills a moment after accepting a market order, so
-// they are polled. If the broker's answer never arrived (ErrUnknownResult),
-// the order is looked up by its client order ID instead of being sent again.
-// When neither gives an answer, errUnresolved is returned.
+// they are polled until the full size has filled. If the broker's answer
+// never arrived (ErrUnknownResult), the order is looked up by its client
+// order ID instead of being sent again. The acknowledgement's status is
+// checked: an order that ended CANCELED/EXPIRED is a definite outcome (any
+// partial fill is still collected), and an unrecognised status is treated
+// as unknown. When neither gives an answer, errUnresolved is returned with
+// whatever broker order ID became known, so the order can be re-looked-up.
 func (r *Runner) send(ctx context.Context, order Order, place func() (broker.OrderAck, error)) (Fill, error) {
 	r.markOrderSent()
 	ack, err := place()
 	if err == nil {
 		r.markAck()
 	}
-	var execs []broker.Execution
 	switch {
 	case errors.Is(err, broker.ErrUnknownResult):
 		r.logf("%s: order %s: no answer from broker (%v); looking it up", r.dep.Name, order.ClientOrderID, err)
-		execs, err = r.lookup(ctx, order)
-		if err != nil {
-			return Fill{}, fmt.Errorf("%w: %v", errUnresolved, err)
-		}
+		execs, lookupErr := r.lookup(ctx, order)
+		return r.fillResult(order, execs, lookupErr)
 	case err != nil:
 		return Fill{}, err // a definite rejection
-	default:
-		execs, err = r.awaitFills(ctx, ack.OrderID)
-		if err != nil {
-			return Fill{}, fmt.Errorf("%w: order %s was accepted but %v", errUnresolved, ack.OrderID, err)
+	case !ackKnown(ack.Status):
+		execs, lookupErr := r.lookup(ctx, order)
+		if lookupErr == nil && filledSize(execs).GreaterThanOrEqual(order.Units) {
+			return r.fillResult(order, execs, nil)
 		}
+		return Fill{BrokerOrderID: ack.OrderID},
+			fmt.Errorf("%w: order %s answered with unrecognised status %q", errUnresolved, ack.OrderID, ack.Status)
+	case ackTerminal(ack.Status):
+		// The order ended without (fully) filling. Collect any partial
+		// fill; with none, this is a definite rejection, not an unknown.
+		execs, execErr := r.awaitFills(ctx, ack.OrderID, order.Units)
+		if execErr != nil {
+			return Fill{BrokerOrderID: ack.OrderID},
+				fmt.Errorf("%w: order %s ended %s but its fills could not be read: %v", errUnresolved, ack.OrderID, ack.Status, execErr)
+		}
+		if len(execs) == 0 {
+			return Fill{}, fmt.Errorf("order %s ended %s without a fill", ack.OrderID, ack.Status)
+		}
+		return r.fillResult(order, execs, nil)
+	default:
+		execs, execErr := r.awaitFills(ctx, ack.OrderID, order.Units)
+		if execErr != nil {
+			return Fill{BrokerOrderID: ack.OrderID},
+				fmt.Errorf("%w: order %s was accepted (%s) but %v", errUnresolved, ack.OrderID, ack.Status, execErr)
+		}
+		if len(execs) == 0 {
+			return Fill{BrokerOrderID: ack.OrderID},
+				fmt.Errorf("%w: order %s was accepted (%s) but no fill was reported", errUnresolved, ack.OrderID, ack.Status)
+		}
+		return r.fillResult(order, execs, nil)
 	}
+}
 
+// fillResult turns collected executions into a fill, classifying a short
+// total as a partial fill and a lookup failure as unresolved.
+func (r *Runner) fillResult(order Order, execs []broker.Execution, lookupErr error) (Fill, error) {
+	if len(execs) == 0 {
+		if lookupErr != nil {
+			return Fill{}, fmt.Errorf("%w: %v", errUnresolved, lookupErr)
+		}
+		return Fill{}, errUnresolved
+	}
 	fill := fillOf(execs)
 	r.markFilled(fill.At)
+	if fill.Size.LessThan(order.Units) {
+		return fill, fmt.Errorf("%w: filled %s of %s", errPartialFill, fill.Size.String(), order.Units.String())
+	}
 	return fill, nil
+}
+
+// cancelRemainder tries to withdraw the unfilled remainder of a partially
+// filled order and then re-reads its fills, which may have completed while
+// the cancel was on its way. remainderGone reports whether nothing more can
+// fill: the cancel was accepted, or the fills now cover the whole order.
+func (r *Runner) cancelRemainder(ctx context.Context, order Order, fill Fill) (total Fill, remainderGone bool) {
+	if fill.BrokerOrderID == "" {
+		return fill, false
+	}
+	cancelErr := r.broker.Cancel(ctx, fill.BrokerOrderID)
+	execs, err := r.broker.Executions(ctx, fill.BrokerOrderID)
+	if err == nil && filledSize(execs).GreaterThan(fill.Size) {
+		fill = fillOf(execs)
+	}
+	if fill.Size.GreaterThanOrEqual(order.Units) {
+		return fill, true
+	}
+	return fill, cancelErr == nil && err == nil
+}
+
+// openPartial books a partially filled entry. The filled part becomes a
+// position of that size (protected as usual); if the remainder could not be
+// withdrawn, the order stays partial, new entries halt, and reconciliation
+// keeps tracking the remainder.
+func (r *Runner) openPartial(ctx context.Context, order Order, fill Fill, side broker.Side, tick market.Tick, stopDistance float64, reason string, cause error) error {
+	fill, remainderGone := r.cancelRemainder(ctx, order, fill)
+	if fill.Size.GreaterThanOrEqual(order.Units) {
+		if err := r.store.MarkOrderFilled(ctx, order, fill); err != nil {
+			return fmt.Errorf("record fill: %w", err)
+		}
+		return r.enter(ctx, fill, side, tick, stopDistance, reason)
+	}
+	if remainderGone {
+		if err := r.store.MarkOrderFilled(ctx, order, fill); err != nil {
+			return fmt.Errorf("record fill: %w", err)
+		}
+		r.note("partial", fmt.Sprintf("filled %s of %s; the rest was cancelled", fill.Size.String(), order.Units.String()))
+		return r.enter(ctx, fill, side, tick, stopDistance, reason)
+	}
+	if err := r.store.MarkOrderPartial(ctx, order, fill, cause.Error()); err != nil {
+		r.logf("%s: record partial fill of %s: %v", r.dep.Name, order.ClientOrderID, err)
+	}
+	if err := r.enter(ctx, fill, side, tick, stopDistance, reason); err != nil {
+		return err
+	}
+	msg := fmt.Sprintf("注文 %s は %s / %s だけ約定し、残りを取り消せませんでした", order.ClientOrderID, fill.Size.String(), order.Units.String())
+	if r.halt != nil {
+		r.halt(ctx, r.dep.Broker, msg)
+	}
+	r.notify("error", msg+"。新規発注を停止しました。ブローカーの画面で確認してください")
+	return cause
 }
 
 // fillOf sums executions into one fill at the size-weighted average price.
@@ -754,42 +874,50 @@ func (r *Runner) pause(ctx context.Context) error {
 	}
 }
 
-// awaitFills polls the fills of an accepted order.
-func (r *Runner) awaitFills(ctx context.Context, orderID string) ([]broker.Execution, error) {
+// awaitFills polls the fills of an accepted order until the full size has
+// filled or the attempts run out. A short total at the end is returned as
+// is (the caller classifies it as a partial fill); an empty total with read
+// errors is an error.
+func (r *Runner) awaitFills(ctx context.Context, orderID string, units decimal.Decimal) ([]broker.Execution, error) {
 	var lastErr error
+	var execs []broker.Execution
 	for attempt := 0; attempt < r.cfg.FillPollAttempts; attempt++ {
 		if attempt > 0 {
 			if err := r.pause(ctx); err != nil {
-				return nil, err
+				return execs, err
 			}
 		}
-		execs, err := r.broker.Executions(ctx, orderID)
+		got, err := r.broker.Executions(ctx, orderID)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		if len(execs) > 0 {
+		lastErr = nil
+		execs = got
+		if filledSize(execs).GreaterThanOrEqual(units) {
 			return execs, nil
 		}
 	}
-	if lastErr != nil {
+	if len(execs) == 0 && lastErr != nil {
 		return nil, fmt.Errorf("its fills could not be read: %v", lastErr)
 	}
-	return nil, errors.New("no fill was reported")
+	return execs, nil
 }
 
-// lookup finds the fills of an order whose result is unknown.
+// lookup finds the fills of an order whose result is unknown, polling until
+// the full size has filled or the attempts run out.
 func (r *Runner) lookup(ctx context.Context, order Order) ([]broker.Execution, error) {
 	finder, ok := r.broker.(broker.OrderLookup)
 	if !ok {
 		return nil, errors.New("broker cannot look orders up")
 	}
 	var lastErr error
+	var execs []broker.Execution
 	known := false
 	for attempt := 0; attempt < r.cfg.FillPollAttempts; attempt++ {
 		if attempt > 0 {
 			if err := r.pause(ctx); err != nil {
-				return nil, err
+				return execs, err
 			}
 		}
 		fills, found, err := finder.FindOrder(ctx, order.Symbol, order.ClientOrderID)
@@ -800,8 +928,14 @@ func (r *Runner) lookup(ctx context.Context, order Order) ([]broker.Execution, e
 		lastErr = nil
 		known = known || found
 		if len(fills) > 0 {
-			return fills, nil
+			execs = fills
+			if filledSize(execs).GreaterThanOrEqual(order.Units) {
+				return execs, nil
+			}
 		}
+	}
+	if len(execs) > 0 {
+		return execs, nil // partial: the caller classifies it
 	}
 	switch {
 	case lastErr != nil:
@@ -815,10 +949,10 @@ func (r *Runner) lookup(ctx context.Context, order Order) ([]broker.Execution, e
 
 // unresolved handles an order whose outcome is unknown: it is recorded, new
 // entries on the broker are halted and a human is told. Nothing is re-sent.
-func (r *Runner) unresolved(ctx context.Context, order Order, cause error) error {
+func (r *Runner) unresolved(ctx context.Context, order Order, brokerOrderID string, cause error) error {
 	msg := fmt.Sprintf("order %s (%s %s %s): %v — 新規発注を停止しました。ブローカーの画面で状態を確認してください",
 		order.ClientOrderID, order.SettleType, order.Side, order.Symbol, cause)
-	if err := r.store.MarkOrderUnknown(ctx, order.ClientOrderID, cause.Error()); err != nil {
+	if err := r.store.MarkOrderUnknown(ctx, order.ClientOrderID, brokerOrderID, cause.Error()); err != nil {
 		r.logf("%s: record unknown order: %v", r.dep.Name, err)
 	}
 	if r.halt != nil {
@@ -880,11 +1014,14 @@ func (r *Runner) close(ctx context.Context, tag, reason string) error {
 			Side: side, Type: broker.OrderMarket, Size: pos.Units,
 		})
 	})
+	if errors.Is(err, errPartialFill) {
+		return r.closePartial(ctx, pos, order, fill, tick, reason, err)
+	}
 	if errors.Is(err, errUnresolved) {
 		// Do not keep retrying: if this close did execute, another close order
 		// would act on a position that no longer exists.
 		r.pendingExit = ""
-		return r.unresolved(ctx, order, err)
+		return r.unresolved(ctx, order, fill.BrokerOrderID, err)
 	}
 	if err != nil {
 		_ = r.store.MarkOrderRejected(ctx, order.ClientOrderID, err.Error())
@@ -894,14 +1031,18 @@ func (r *Runner) close(ctx context.Context, tag, reason string) error {
 	if err := r.store.MarkOrderFilled(ctx, order, fill); err != nil {
 		return fmt.Errorf("record fill: %w", err)
 	}
+	return r.settleClose(ctx, pos, fill, expectedFill(side, tick), reason)
+}
 
+// settleClose records a fully filled close against the position on record.
+func (r *Runner) settleClose(ctx context.Context, pos *Position, fill Fill, expected decimal.Decimal, reason string) error {
 	gross := fill.Price.Sub(pos.OpenPrice).Mul(pos.Units)
 	if pos.Side == broker.SideSell {
 		gross = gross.Neg()
 	}
 	net := gross.Sub(pos.Fees).Sub(fill.Fee)
 	closing := Closing{Price: fill.Price, RealizedPnL: net, Fee: fill.Fee, At: fill.At,
-		Expected: expectedFill(side, tick), Reason: reason}
+		Expected: expected, Reason: reason}
 	if err := r.store.ClosePosition(ctx, pos.ID, closing); err != nil {
 		return fmt.Errorf("record close: %w", err)
 	}
@@ -909,6 +1050,37 @@ func (r *Runner) close(ctx context.Context, tag, reason string) error {
 	r.notify("closed", fmt.Sprintf("%s %s closed @ %s (%s), P&L %s JPY",
 		pos.Side, pos.Symbol, fill.Price.String(), reason, net.StringFixed(0)))
 	return nil
+}
+
+// closePartial handles a close that only partly filled. The remainder is
+// withdrawn if possible; either way the position stays on record at its
+// full size (a partial close cannot be booked against it yet), the order
+// stays partial, new entries halt, and reconciliation keeps tracking the
+// remainder: if it fills, the close is settled from the total fill.
+func (r *Runner) closePartial(ctx context.Context, pos *Position, order Order, fill Fill, tick market.Tick, reason string, cause error) error {
+	fill, _ = r.cancelRemainder(ctx, order, fill)
+	if fill.Size.GreaterThanOrEqual(order.Units) {
+		if err := r.store.MarkOrderFilled(ctx, order, fill); err != nil {
+			return fmt.Errorf("record fill: %w", err)
+		}
+		side := broker.SideSell
+		if pos.Side == broker.SideSell {
+			side = broker.SideBuy
+		}
+		return r.settleClose(ctx, pos, fill, expectedFill(side, tick), reason)
+	}
+	// Do not keep retrying the exit: part of it executed, and another close
+	// order would act on a position whose remaining size is not yet known.
+	r.pendingExit = ""
+	if err := r.store.MarkOrderPartial(ctx, order, fill, cause.Error()); err != nil {
+		r.logf("%s: record partial fill of %s: %v", r.dep.Name, order.ClientOrderID, err)
+	}
+	msg := fmt.Sprintf("決済注文 %s は %s / %s だけ約定しました", order.ClientOrderID, fill.Size.String(), order.Units.String())
+	if r.halt != nil {
+		r.halt(ctx, r.dep.Broker, msg)
+	}
+	r.notify("error", msg+"。新規発注を停止しました。ブローカーの画面で確認してください")
+	return cause
 }
 
 // ForceClose exits the current position at market (kill switch). If it cannot

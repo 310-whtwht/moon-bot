@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -144,7 +146,7 @@ func TestAssetsAndPositions(t *testing.T) {
 
 	positions, err := p.OpenPositions(context.Background(), "USD_JPY")
 	require.NoError(t, err)
-	assert.Equal(t, "symbol=USD_JPY", f.last().Query, "the query is sent but not signed")
+	assert.Equal(t, "count=100&symbol=USD_JPY", f.last().Query, "the query is sent but not signed")
 	require.Len(t, positions, 1)
 	assert.Equal(t, broker.Position{PositionID: "123456789", Symbol: "USD_JPY", Side: broker.SideBuy,
 		Size: dec("10000"), OpenPrice: dec("141.269"), OpenedAt: time.Date(2019, 3, 21, 5, 18, 9, 11e6, time.UTC)}, positions[0])
@@ -376,4 +378,138 @@ func TestRecentExecutions(t *testing.T) {
 	require.Len(t, execs, 2)
 	assert.Equal(t, "CLOSE", execs[0].SettleType)
 	assert.Equal(t, "2234567", execs[0].PositionID)
+}
+
+// --- Phase A fault injection: response checking and paging -------------------
+
+func TestCancelNotAcceptedIsAnError(t *testing.T) {
+	f, p := newFakeAPI(t)
+	// The cancel was answered, but this order is not in the success list:
+	// it must not be reported as cancelled.
+	f.on("POST /v1/cancelOrders", `{"status":0,"data":{"success":[]}}`)
+	err := p.Cancel(context.Background(), "123456789")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not accepted")
+
+	f.on("POST /v1/cancelOrders", `{"status":0,"data":{"success":[{"rootOrderId":999}]}}`)
+	assert.Error(t, p.Cancel(context.Background(), "123456789"), "another order's success is not this order's")
+
+	f.on("POST /v1/cancelOrders", `{"status":0,"data":{"success":[{"rootOrderId":123456789}]}}`)
+	assert.NoError(t, p.Cancel(context.Background(), "123456789"))
+}
+
+func TestUndecodableOrderAnswerIsUnknownResult(t *testing.T) {
+	order := broker.OpenOrder{Symbol: "USD_JPY", Side: broker.SideBuy, Type: broker.OrderMarket, Size: dec("100")}
+
+	t.Run("garbage body", func(t *testing.T) {
+		f, p := newFakeAPI(t)
+		f.on("POST /v1/order", `this is not json`)
+		_, err := p.PlaceOpen(context.Background(), order)
+		assert.ErrorIs(t, err, broker.ErrUnknownResult,
+			"the order may have been accepted; only the answer is unreadable")
+	})
+
+	t.Run("garbage data field", func(t *testing.T) {
+		f, p := newFakeAPI(t)
+		f.on("POST /v1/order", `{"status":0,"data":"not-a-list"}`)
+		_, err := p.PlaceOpen(context.Background(), order)
+		assert.ErrorIs(t, err, broker.ErrUnknownResult)
+	})
+
+	t.Run("garbage cancel answer", func(t *testing.T) {
+		f, p := newFakeAPI(t)
+		f.on("POST /v1/cancelOrders", `<html>proxy error</html>`)
+		assert.ErrorIs(t, p.Cancel(context.Background(), "123"), broker.ErrUnknownResult)
+	})
+
+	t.Run("garbage read-only answer stays a plain error", func(t *testing.T) {
+		f, p := newFakeAPI(t)
+		f.on("GET /v1/account/assets", `not json`)
+		_, err := p.Assets(context.Background())
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, broker.ErrUnknownResult)
+	})
+}
+
+func TestOrderAckStatusIsChecked(t *testing.T) {
+	order := broker.OpenOrder{Symbol: "USD_JPY", Side: broker.SideBuy, Type: broker.OrderMarket, Size: dec("100")}
+
+	for _, status := range []string{"EXECUTED", "ORDERED", "WAITING", "EXPIRED", "CANCELED"} {
+		f, p := newFakeAPI(t)
+		f.on("POST /v1/order", fmt.Sprintf(
+			`{"status":0,"data":[{"orderId":42,"clientOrderId":"x","status":%q,"timestamp":"2019-03-19T02:15:06.059Z"}]}`, status))
+		ack, err := p.PlaceOpen(context.Background(), order)
+		require.NoError(t, err, status)
+		assert.Equal(t, status, ack.Status, "terminal statuses are passed through for the caller to interpret")
+	}
+
+	for _, body := range []string{
+		`{"status":0,"data":[{"orderId":42,"status":"SOMETHING_ELSE"}]}`,
+		`{"status":0,"data":[{"orderId":42}]}`,
+		`{"status":0,"data":[{"status":"EXECUTED"}]}`,
+		`{"status":0,"data":[]}`,
+	} {
+		f, p := newFakeAPI(t)
+		f.on("POST /v1/order", body)
+		_, err := p.PlaceOpen(context.Background(), order)
+		assert.ErrorIs(t, err, broker.ErrUnknownResult, body)
+	}
+}
+
+// pagedList serves ids total..1 in pages of at most 100, honouring prevId
+// (only ids below prevId), like the documented list endpoints.
+func pagedList(total int, render func(id int) string) func(int, http.ResponseWriter, recorded) {
+	return func(_ int, w http.ResponseWriter, r recorded) {
+		prev := total + 1
+		for _, kv := range strings.Split(r.Query, "&") {
+			if strings.HasPrefix(kv, "prevId=") {
+				prev, _ = strconv.Atoi(strings.TrimPrefix(kv, "prevId="))
+			}
+		}
+		var items []string
+		for id := prev - 1; id >= 1 && len(items) < 100; id-- {
+			items = append(items, render(id))
+		}
+		fmt.Fprintf(w, `{"status":0,"data":{"list":[%s]}}`, strings.Join(items, ","))
+	}
+}
+
+func TestOpenPositionsPagesBeyond100(t *testing.T) {
+	f, p := newFakeAPI(t)
+	f.handlers["GET /v1/openPositions"] = pagedList(205, func(id int) string {
+		return fmt.Sprintf(`{"positionId":%d,"symbol":"USD_JPY","side":"BUY","size":"100","price":"150.0","timestamp":"2019-03-21T05:18:09.011Z"}`, id)
+	})
+
+	positions, err := p.OpenPositions(context.Background(), "USD_JPY")
+	require.NoError(t, err)
+	require.Len(t, positions, 205, "all pages are read, not just the first 100")
+	seen := map[string]bool{}
+	for _, pos := range positions {
+		assert.False(t, seen[pos.PositionID], "no duplicates across pages")
+		seen[pos.PositionID] = true
+	}
+	assert.Equal(t, 3, f.count("GET /v1/openPositions"))
+	assert.Contains(t, f.requests[0].Query, "count=100")
+	assert.Contains(t, f.requests[1].Query, "prevId=")
+}
+
+func TestFindOrderPagesActiveOrdersBeyond100(t *testing.T) {
+	f, p := newFakeAPI(t)
+	f.on("GET /v1/latestExecutions", `{"status":0,"data":{"list":[]}}`)
+	f.handlers["GET /v1/activeOrders"] = pagedList(205, func(id int) string {
+		client := fmt.Sprintf("other%d", id)
+		if id == 3 { // on the third page
+			client = "target1"
+		}
+		return fmt.Sprintf(`{"orderId":%d,"clientOrderId":%q,"status":"ORDERED"}`, id, client)
+	})
+
+	_, found, err := p.FindOrder(context.Background(), "USD_JPY", "target-1")
+	require.NoError(t, err)
+	assert.True(t, found, "a working order beyond the first page is still found")
+	assert.Equal(t, 3, f.count("GET /v1/activeOrders"))
+
+	_, found, err = p.FindOrder(context.Background(), "USD_JPY", "never-sent")
+	require.NoError(t, err)
+	assert.False(t, found)
 }

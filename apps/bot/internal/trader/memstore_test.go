@@ -32,6 +32,10 @@ type memOrder struct {
 	Working       bool // an accepted limit order waiting for its fill
 	BrokerOrderID string
 	Limit, Stop   decimal.Decimal
+	// FilledQuantity and TradeRows mirror the orders/trades rows: one trade
+	// row per order, however often the fill is recorded.
+	FilledQuantity decimal.Decimal
+	TradeRows      int
 }
 
 type memPosition struct {
@@ -113,9 +117,35 @@ func (s *memStore) CreateOrder(_ context.Context, o Order) (bool, error) {
 func (s *memStore) MarkOrderFilled(_ context.Context, o Order, f Fill) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.orders[o.ClientOrderID].Status = "filled"
-	s.orders[o.ClientOrderID].Working = false
-	s.orders[o.ClientOrderID].Fill = f
+	m := s.orders[o.ClientOrderID]
+	m.Status = "filled"
+	m.Working = false
+	m.Fill = f
+	m.FilledQuantity = f.Size
+	if m.TradeRows == 0 {
+		m.TradeRows = 1
+	}
+	if f.BrokerOrderID != "" {
+		m.BrokerOrderID = f.BrokerOrderID
+	}
+	return nil
+}
+
+func (s *memStore) MarkOrderPartial(_ context.Context, o Order, f Fill, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.orders[o.ClientOrderID]
+	m.Status = "partial"
+	m.Working = false
+	m.Fill = f
+	m.FilledQuantity = f.Size
+	m.Reason = reason
+	if m.TradeRows == 0 {
+		m.TradeRows = 1
+	}
+	if f.BrokerOrderID != "" {
+		m.BrokerOrderID = f.BrokerOrderID
+	}
 	return nil
 }
 
@@ -127,12 +157,35 @@ func (s *memStore) MarkOrderRejected(_ context.Context, id, reason string) error
 	return nil
 }
 
-func (s *memStore) MarkOrderUnknown(_ context.Context, id, reason string) error {
+func (s *memStore) MarkOrderUnknown(_ context.Context, id, brokerOrderID, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.orders[id].Status = "unknown"
-	s.orders[id].Reason = reason
+	m := s.orders[id]
+	m.Status = "unknown"
+	m.Working = false
+	m.Reason = reason
+	if brokerOrderID != "" {
+		m.BrokerOrderID = brokerOrderID
+	}
 	return nil
+}
+
+func (s *memStore) UnresolvedOrders(_ context.Context, brokerName, accountID string) ([]UnresolvedOrder, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []UnresolvedOrder
+	for _, id := range s.orderSeq {
+		m := s.orders[id]
+		if m.Broker != brokerName || m.AccountID != accountID || m.DeploymentID == "" {
+			continue
+		}
+		switch m.Status {
+		case "pending", "unknown", "partial":
+			out = append(out, UnresolvedOrder{Order: m.Order, Status: m.Status,
+				BrokerOrderID: m.BrokerOrderID, FilledQuantity: m.FilledQuantity, Reason: m.Reason})
+		}
+	}
+	return out, nil
 }
 
 func (s *memStore) InsertPosition(_ context.Context, p Position) error {

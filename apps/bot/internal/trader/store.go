@@ -100,6 +100,24 @@ type Order struct {
 	BrokerPositionID  string // for closes
 }
 
+// UnresolvedOrder is an order whose outcome is not settled: it was recorded
+// but never confirmed filled, rejected or cancelled (pending), its result is
+// unknown (submitted with an error message), or only part of it filled
+// (partial). While one exists on an account, new entries on that account are
+// refused; exits are never blocked by it. Working limit entries are not
+// unresolved: they are tracked separately (WorkingOrders).
+type UnresolvedOrder struct {
+	Order
+	// Status is the stored status: pending, submitted (unknown) or partial.
+	Status string
+	// BrokerOrderID is the broker's order ID when it became known.
+	BrokerOrderID string
+	// FilledQuantity is how much is known to have filled (partial orders).
+	FilledQuantity decimal.Decimal
+	// Reason is the stored error message, when any.
+	Reason string
+}
+
 // Closing is how a position was closed.
 type Closing struct {
 	Price       decimal.Decimal
@@ -138,7 +156,15 @@ type Store interface {
 	// CreateOrder records a pending order. created is false when an order with
 	// the same ClientOrderID already exists (the action was already taken).
 	CreateOrder(ctx context.Context, o Order) (created bool, err error)
+	// MarkOrderFilled records the order's total fill. It is idempotent:
+	// calling it again with the same fill must not record a second trade,
+	// and calling it with a larger total (the remainder of a partial fill
+	// arrived) updates the one trade row to the new total.
 	MarkOrderFilled(ctx context.Context, o Order, f Fill) error
+	// MarkOrderPartial records that part of the order filled and the rest is
+	// still unaccounted for. The partial fill is recorded as the order's
+	// (single) trade, so a later MarkOrderFilled with the total replaces it.
+	MarkOrderPartial(ctx context.Context, o Order, f Fill, reason string) error
 	MarkOrderRejected(ctx context.Context, clientOrderID, reason string) error
 	// MarkOrderWorking records that a limit order was accepted and is waiting
 	// for a fill, with its price and the stop planned for the position.
@@ -150,7 +176,14 @@ type Store interface {
 	WorkingOrders(ctx context.Context, deploymentID string) ([]WorkingOrder, error)
 	// MarkOrderUnknown records that the order was sent but its outcome could
 	// not be determined; it needs a human (or reconciliation) to resolve.
-	MarkOrderUnknown(ctx context.Context, clientOrderID, reason string) error
+	// brokerOrderID is recorded when known ("" keeps any stored one), so the
+	// order can be looked up by ID instead of only by client order ID.
+	MarkOrderUnknown(ctx context.Context, clientOrderID, brokerOrderID, reason string) error
+	// UnresolvedOrders returns the account's orders whose outcome is not
+	// settled (pending, unknown or partial), oldest first. Only orders the
+	// bot itself recorded (with a deployment) count: rows created through
+	// the API were never sent to a broker and must not block entries.
+	UnresolvedOrders(ctx context.Context, brokerName, accountID string) ([]UnresolvedOrder, error)
 
 	InsertPosition(ctx context.Context, p Position) error
 	// SetPositionStopOrder records (or clears, with "") the broker-side stop order.

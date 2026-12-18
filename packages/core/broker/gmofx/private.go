@@ -297,6 +297,11 @@ func (p *Private) once(ctx context.Context, method, path string, query url.Value
 		} `json:"messages"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
+		if sent {
+			// The request may have been accepted and only the answer is
+			// unreadable: that is an unknown result, never a rejection.
+			return fmt.Errorf("gmofx: decode %s: %w (%v, http %d)", path, broker.ErrUnknownResult, err, resp.StatusCode)
+		}
 		if resp.StatusCode != http.StatusOK {
 			return &APIError{HTTPStatus: resp.StatusCode, Message: strings.TrimSpace(string(raw))}
 		}
@@ -313,6 +318,9 @@ func (p *Private) once(ctx context.Context, method, path string, query url.Value
 		return nil
 	}
 	if err := json.Unmarshal(env.Data, out); err != nil {
+		if sent {
+			return fmt.Errorf("gmofx: decode %s data: %w (%v)", path, broker.ErrUnknownResult, err)
+		}
 		return fmt.Errorf("gmofx: decode %s data: %w", path, err)
 	}
 	return nil
@@ -334,32 +342,54 @@ func (p *Private) Assets(ctx context.Context) (broker.Assets, error) {
 	return broker.Assets{Currency: "JPY", Equity: data[0].Equity, AvailableMargin: data[0].AvailableAmount}, nil
 }
 
+// pageSize is the documented maximum page for the list endpoints
+// (openPositions, activeOrders): count is at most 100, and prevId pages
+// through the rest.
+const pageSize = 100
+
 func (p *Private) OpenPositions(ctx context.Context, symbol string) ([]broker.Position, error) {
-	q := url.Values{}
-	if symbol != "" {
-		q.Set("symbol", symbol)
+	var out []broker.Position
+	seen := map[int64]bool{}
+	prevID := int64(0)
+	for {
+		q := url.Values{}
+		if symbol != "" {
+			q.Set("symbol", symbol)
+		}
+		q.Set("count", strconv.Itoa(pageSize))
+		if prevID != 0 {
+			q.Set("prevId", strconv.FormatInt(prevID, 10))
+		}
+		var data struct {
+			List []struct {
+				PositionID int64           `json:"positionId"`
+				Symbol     string          `json:"symbol"`
+				Side       string          `json:"side"`
+				Size       decimal.Decimal `json:"size"`
+				Price      decimal.Decimal `json:"price"`
+				Timestamp  time.Time       `json:"timestamp"`
+			} `json:"list"`
+		}
+		if err := p.call(ctx, http.MethodGet, "/v1/openPositions", q, nil, &data); err != nil {
+			return nil, err
+		}
+		added := 0
+		for _, d := range data.List {
+			if seen[d.PositionID] {
+				continue
+			}
+			seen[d.PositionID] = true
+			added++
+			out = append(out, broker.Position{
+				PositionID: strconv.FormatInt(d.PositionID, 10), Symbol: d.Symbol, Side: broker.Side(d.Side),
+				Size: d.Size, OpenPrice: d.Price, OpenedAt: d.Timestamp.UTC(),
+			})
+		}
+		if len(data.List) < pageSize || added == 0 {
+			return out, nil
+		}
+		prevID = data.List[len(data.List)-1].PositionID
 	}
-	var data struct {
-		List []struct {
-			PositionID int64           `json:"positionId"`
-			Symbol     string          `json:"symbol"`
-			Side       string          `json:"side"`
-			Size       decimal.Decimal `json:"size"`
-			Price      decimal.Decimal `json:"price"`
-			Timestamp  time.Time       `json:"timestamp"`
-		} `json:"list"`
-	}
-	if err := p.call(ctx, http.MethodGet, "/v1/openPositions", q, nil, &data); err != nil {
-		return nil, err
-	}
-	out := make([]broker.Position, 0, len(data.List))
-	for _, d := range data.List {
-		out = append(out, broker.Position{
-			PositionID: strconv.FormatInt(d.PositionID, 10), Symbol: d.Symbol, Side: broker.Side(d.Side),
-			Size: d.Size, OpenPrice: d.Price, OpenedAt: d.Timestamp.UTC(),
-		})
-	}
-	return out, nil
 }
 
 // --- orders ------------------------------------------------------------------
@@ -371,11 +401,24 @@ type orderResponse struct {
 	Timestamp     time.Time `json:"timestamp"`
 }
 
+// orderStatuses are the documented order states. An answer carrying
+// anything else (or no order ID) cannot be trusted as an acknowledgement:
+// the order may exist, so it is an unknown result to look up, not a success
+// and not a rejection.
+var orderStatuses = map[string]bool{
+	"WAITING": true, "ORDERED": true, "MODIFYING": true,
+	"CANCELED": true, "EXECUTED": true, "EXPIRED": true,
+}
+
 func (p *Private) ack(data []orderResponse) (broker.OrderAck, error) {
-	if len(data) == 0 {
+	if len(data) == 0 || data[0].OrderID == 0 {
 		return broker.OrderAck{}, fmt.Errorf("gmofx: order accepted without an order id: %w", broker.ErrUnknownResult)
 	}
 	d := data[0]
+	if !orderStatuses[d.Status] {
+		return broker.OrderAck{}, fmt.Errorf("gmofx: order %d answered with unrecognised status %q: %w",
+			d.OrderID, d.Status, broker.ErrUnknownResult)
+	}
 	return broker.OrderAck{
 		OrderID: strconv.FormatInt(d.OrderID, 10), ClientOrderID: d.ClientOrderID,
 		Status: d.Status, AcceptedAt: d.Timestamp.UTC(),
@@ -446,13 +489,29 @@ func (p *Private) PlaceClose(ctx context.Context, order broker.CloseOrder) (brok
 	return p.ack(data)
 }
 
-// Cancel cancels a working order (POST /v1/cancelOrders).
+// Cancel cancels a working order (POST /v1/cancelOrders). The response
+// lists the orders whose cancellation was accepted; if this order is not
+// in that list, the cancel did not take and an error is returned instead
+// of reporting success.
 func (p *Private) Cancel(ctx context.Context, orderID string) error {
 	id, err := strconv.ParseInt(orderID, 10, 64)
 	if err != nil {
 		return fmt.Errorf("gmofx: invalid order id %q", orderID)
 	}
-	return p.call(ctx, http.MethodPost, "/v1/cancelOrders", nil, map[string]any{"rootOrderIds": []int64{id}}, nil)
+	var data struct {
+		Success []struct {
+			RootOrderID int64 `json:"rootOrderId"`
+		} `json:"success"`
+	}
+	if err := p.call(ctx, http.MethodPost, "/v1/cancelOrders", nil, map[string]any{"rootOrderIds": []int64{id}}, &data); err != nil {
+		return err
+	}
+	for _, ok := range data.Success {
+		if ok.RootOrderID == id {
+			return nil
+		}
+	}
+	return fmt.Errorf("gmofx: cancel of order %d was not accepted (success list does not contain it)", id)
 }
 
 // --- executions --------------------------------------------------------------
@@ -527,23 +586,41 @@ func (p *Private) FindOrder(ctx context.Context, symbol, clientOrderID string) (
 		return fills, true, nil
 	}
 
-	q := url.Values{}
-	q.Set("symbol", symbol)
-
-	var active struct {
-		List []struct {
-			ClientOrderID string `json:"clientOrderId"`
-		} `json:"list"`
-	}
-	if err := p.call(ctx, http.MethodGet, "/v1/activeOrders", q, nil, &active); err != nil {
-		return nil, false, err
-	}
-	for _, o := range active.List {
-		if o.ClientOrderID == want {
-			return nil, true, nil // accepted and still working, no fills yet
+	// Working orders are paged (count at most 100, prevId for the rest):
+	// the order being looked up may sit beyond the first page.
+	seen := map[int64]bool{}
+	prevID := int64(0)
+	for {
+		q := url.Values{}
+		q.Set("symbol", symbol)
+		q.Set("count", strconv.Itoa(pageSize))
+		if prevID != 0 {
+			q.Set("prevId", strconv.FormatInt(prevID, 10))
 		}
+		var active struct {
+			List []struct {
+				OrderID       int64  `json:"orderId"`
+				ClientOrderID string `json:"clientOrderId"`
+			} `json:"list"`
+		}
+		if err := p.call(ctx, http.MethodGet, "/v1/activeOrders", q, nil, &active); err != nil {
+			return nil, false, err
+		}
+		added := 0
+		for _, o := range active.List {
+			if o.ClientOrderID == want {
+				return nil, true, nil // accepted and still working, no fills yet
+			}
+			if !seen[o.OrderID] {
+				seen[o.OrderID] = true
+				added++
+			}
+		}
+		if len(active.List) < pageSize || added == 0 {
+			return nil, false, nil
+		}
+		prevID = active.List[len(active.List)-1].OrderID
 	}
-	return nil, false, nil
 }
 
 // latestExecutions returns the fills of the last day, newest first (up to 100).
