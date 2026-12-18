@@ -54,6 +54,9 @@ func (r *Runner) placeLimit(ctx context.Context, tag string, order Order, tick m
 	if wait <= 0 {
 		wait = defaultLimitWait
 	}
+	r.gateSet("entry_order", EntryLimit)
+	r.gateSet("limit_price", canonDecimal(limit))
+	r.gateSet("limit_wait_ns", int64(wait))
 
 	r.markOrderSent()
 	ack, err := r.broker.PlaceOpen(ctx, broker.OpenOrder{
@@ -64,13 +67,16 @@ func (r *Runner) placeLimit(ctx context.Context, tag string, order Order, tick m
 		r.markAck()
 	}
 	if errors.Is(err, broker.ErrUnknownResult) {
+		r.setIntent("order_placed", "outcome_unknown")
 		return r.unresolved(ctx, order, "", fmt.Errorf("%w: %v", errUnresolved, err))
 	}
 	if err != nil {
 		r.notify("rejected", err.Error())
+		r.setIntent("rejected", "broker_rejected: "+err.Error())
 		return r.store.MarkOrderRejected(ctx, order.ClientOrderID, err.Error())
 	}
 	if !ackKnown(ack.Status) {
+		r.setIntent("order_placed", "outcome_unknown")
 		return r.unresolved(ctx, order, ack.OrderID,
 			fmt.Errorf("%w: limit order %s answered with unrecognised status %q", errUnresolved, ack.OrderID, ack.Status))
 	}
@@ -80,13 +86,16 @@ func (r *Runner) placeLimit(ctx context.Context, tag string, order Order, tick m
 		execs, execErr := r.broker.Executions(ctx, ack.OrderID)
 		switch {
 		case execErr != nil:
+			r.setIntent("order_placed", "outcome_unknown")
 			return r.unresolved(ctx, order, ack.OrderID,
 				fmt.Errorf("%w: limit order %s ended %s but its fills could not be read: %v", errUnresolved, ack.OrderID, ack.Status, execErr))
 		case len(execs) == 0:
 			msg := fmt.Sprintf("limit order %s ended %s without a fill", ack.OrderID, ack.Status)
 			r.notify("rejected", msg)
+			r.setIntent("rejected", "broker_rejected: "+msg)
 			return r.store.MarkOrderRejected(ctx, order.ClientOrderID, msg)
 		default:
+			r.setIntent("order_placed", "filled")
 			r.working = &workingEntry{
 				order: order, brokerOrderID: ack.OrderID, tag: tag, side: order.Side, limit: limit,
 				stopDistance: stopDistance, reason: reason, wait: wait, deadline: r.now().Add(wait),
@@ -106,6 +115,7 @@ func (r *Runner) placeLimit(ctx context.Context, tag string, order Order, tick m
 		stopDistance: stopDistance, reason: reason, wait: wait, deadline: r.now().Add(wait),
 		decision: r.decision,
 	}
+	r.setIntent("order_placed", "limit_working")
 	r.note("pending", fmt.Sprintf("limit %s %s %s @ %s, waiting up to %s",
 		order.Side, order.Units.String(), order.Symbol, limit.String(), wait))
 	r.logf("%s: limit entry %s %s %s @ %s is working (order %s, up to %s)",

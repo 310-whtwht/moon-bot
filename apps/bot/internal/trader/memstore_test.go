@@ -20,6 +20,10 @@ type memStore struct {
 	orderSeq    []string
 	positions   []*memPosition
 	bars        []BarDecision
+	sessions    []StrategySession
+	decisions   []DecisionRecord
+	// replayErr makes RecordSession / RecordDecision fail.
+	replayErr error
 	// paperCountErr makes PaperTradeCount fail.
 	paperCountErr error
 }
@@ -396,4 +400,24 @@ func (s *memStore) WorkingOrders(_ context.Context, deploymentID string) ([]Work
 		}
 	}
 	return out, nil
+}
+
+func (s *memStore) RecordSession(_ context.Context, sess StrategySession) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.replayErr != nil {
+		return s.replayErr
+	}
+	s.sessions = append(s.sessions, sess)
+	return nil
+}
+
+func (s *memStore) RecordDecision(_ context.Context, d DecisionRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.replayErr != nil {
+		return s.replayErr
+	}
+	s.decisions = append(s.decisions, d)
+	return nil
 }

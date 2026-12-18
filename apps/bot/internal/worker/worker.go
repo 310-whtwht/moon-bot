@@ -187,6 +187,7 @@ func (w *Worker) startTrader(ctx context.Context) error {
 		Config: trader.Config{
 			AccountLimits: tc.AccountLimits, GlobalLimits: tc.GlobalLimits,
 			ReconcileInterval: tc.ReconcileInterval, LiveMinPaperTrades: tc.LiveMinPaperTrades,
+			CodeRevision: tc.CodeRevision,
 			// Reloaded hourly, so a new weekly report reaches running strategies.
 			Data: &series.Cache{Load: series.MySQLStore{DB: w.db}.Load, TTL: time.Hour, Logf: log.Printf},
 		},

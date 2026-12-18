@@ -363,3 +363,66 @@ VALUES (UUID(), 'phase-a-api', 'paper', ?, 'USD_JPY', 'buy', 'market', 100, 'pen
 	}
 	assert.ElementsMatch(t, []string{"phase-a-pending:pending", "phase-a-unknown:submitted"}, ids)
 }
+
+// TestMySQLStore_ReplayRecording checks the append-only session and
+// decision inserts (migration 022) against a migrated database when
+// MOONBOT_TEST_DSN is set.
+func TestMySQLStore_ReplayRecording(t *testing.T) {
+	dsn := os.Getenv("MOONBOT_TEST_DSN")
+	if dsn == "" {
+		t.Skip("MOONBOT_TEST_DSN not set")
+	}
+	db, err := sql.Open("mysql", dsn)
+	require.NoError(t, err)
+	defer db.Close()
+	ctx := context.Background()
+	store := &MySQLStore{DB: db}
+
+	const deployID = "e2e00000-0000-0000-0000-0000000000r0"
+	cleanup := func() {
+		for _, q := range []string{
+			`DELETE FROM decision_log WHERE deployment_id = '` + deployID + `'`,
+			`DELETE FROM strategy_sessions WHERE deployment_id = '` + deployID + `'`,
+		} {
+			_, err := db.ExecContext(ctx, q)
+			require.NoError(t, err)
+		}
+	}
+	cleanup()
+	defer cleanup()
+
+	first, last := t0, t0.Add(9*time.Hour)
+	sess := StrategySession{
+		ID: "e2e00000-0000-0000-0000-0000000000s1", DeploymentID: deployID,
+		StartedAt: t0.Add(10 * time.Hour), Reason: "start",
+		StrategyVersionID: "v1", StrategyType: "test_scripted",
+		ParamsJSON: `{}`, ScriptSHA256: fmt.Sprintf("%064d", 1),
+		WarmupFirstBar: &first, WarmupLastBar: &last, WarmupBars: 10,
+		WarmupJSON: `[]`, WarmupHash: fmt.Sprintf("%064d", 2),
+		CodeRevision: "unknown", ConfigJSON: `{}`, ConfigHash: fmt.Sprintf("%064d", 3),
+	}
+	require.NoError(t, store.RecordSession(ctx, sess))
+
+	dec := DecisionRecord{
+		DeploymentID: deployID, SessionID: sess.ID,
+		BarTime: t0.Add(10 * time.Hour), DecidedAt: t0.Add(11*time.Hour + 5*time.Second),
+		Action: "HOLD", IntentClass: "hold",
+		InputJSON: `{}`, ResultJSON: `{}`, // GateJSON empty: stored as NULL
+		InputHash: fmt.Sprintf("%064d", 4), ConfigHash: sess.ConfigHash,
+		ResultHash: fmt.Sprintf("%064d", 5), RecordedAt: t0.Add(11*time.Hour + 5*time.Second),
+	}
+	require.NoError(t, store.RecordDecision(ctx, dec))
+	// A re-judged bar appends a second row instead of overwriting.
+	require.NoError(t, store.RecordDecision(ctx, dec))
+
+	var sessions, decisions int
+	var gate sql.NullString
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM strategy_sessions WHERE deployment_id = ?`, deployID).Scan(&sessions))
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT COUNT(*), MAX(gate_json) FROM decision_log WHERE deployment_id = ?`, deployID).
+		Scan(&decisions, &gate))
+	assert.Equal(t, 1, sessions)
+	assert.Equal(t, 2, decisions)
+	assert.False(t, gate.Valid, "HOLD gate_json is NULL")
+}
