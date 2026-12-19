@@ -45,15 +45,10 @@ type workingEntry struct {
 // placeLimit sends an entry as a limit order resting at the near side of the
 // quote (buy at BID, sell at ASK) instead of crossing the spread, and leaves
 // it waiting. The order has already passed the guard and the risk checks.
-func (r *Runner) placeLimit(ctx context.Context, tag string, order Order, tick market.Tick, stopDistance float64, reason string) error {
-	limit, plannedStop := tick.Bid, tick.Bid.Sub(decimal.NewFromFloat(stopDistance))
-	if order.Side == broker.SideSell {
-		limit, plannedStop = tick.Ask, tick.Ask.Add(decimal.NewFromFloat(stopDistance))
-	}
-	wait := r.dep.LimitWait
-	if wait <= 0 {
-		wait = defaultLimitWait
-	}
+// The limit price, planned stop and wait were decided by DecideEntryPost;
+// this executes that plan (layer 3).
+func (r *Runner) placeLimit(ctx context.Context, tag string, order Order, tick market.Tick, stopDistance float64, reason string, plan EntryOrderPlan) error {
+	limit, plannedStop, wait := plan.LimitPrice, plan.PlannedStop, plan.Wait
 	r.gateSet("entry_order", EntryLimit)
 	r.gateSet("limit_price", canonDecimal(limit))
 	r.gateSet("limit_wait_ns", int64(wait))
