@@ -24,21 +24,13 @@ import (
 
 // entriesBlockedByUnresolved reports whether an unresolved order on the
 // account refuses a new entry. A store error refuses too (fail closed).
+// Fetching and recording stay here; the verdict is decideUnresolved.
 func (r *Runner) entriesBlockedByUnresolved(ctx context.Context) (bool, string) {
 	orders, err := r.store.UnresolvedOrders(ctx, r.dep.Broker, r.dep.AccountID)
 	// Record the input itself (count, first order, read failure), not
 	// only the refusal message, so the decision can be re-run (R3a).
 	r.gateSet("unresolved_input", unresolvedInputCanonical(orders, err))
-	if err != nil {
-		return true, fmt.Sprintf("entry refused: unresolved orders could not be read (%v)", err)
-	}
-	if len(orders) == 0 {
-		return false, ""
-	}
-	o := orders[0]
-	return true, fmt.Sprintf("entry refused: order %s (%s %s %s) is %s and unresolved; "+
-		"new entries stay blocked until it is resolved (releasing the kill switch does not resume them)",
-		o.ClientOrderID, o.SettleType, o.Side, o.Symbol, o.Status)
+	return decideUnresolved(orders, err)
 }
 
 // scanUnresolvedAtStartUp runs once when the runner first loads: leftover
