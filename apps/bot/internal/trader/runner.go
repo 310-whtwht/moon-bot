@@ -110,6 +110,9 @@ type Runner struct {
 	sessionID string
 	dataRec   *recordingData
 	pending   *pendingDecision
+	// lastWorking is the latest working-entry resolution, for replay
+	// recording of the bar decision that forced it (R3a).
+	lastWorking *workingOutcome
 	// replayFailures counts replay recording failures. Recording never
 	// blocks trading; the count is logged with each failure.
 	replayFailures int
@@ -223,6 +226,7 @@ func (r *Runner) Poll(ctx context.Context) error {
 				r.strategyErr = msg
 				r.notify("error", "strategy stopped: "+msg)
 			}
+			r.gateError("strategy_error", f.Err(), "strategy_error")
 			r.setIntent("strategy_error", f.Err().Error())
 			r.finishDecision(ctx, pending)
 			continue
@@ -247,8 +251,10 @@ func (r *Runner) Poll(ctx context.Context) error {
 		// Resolving the old entry is not part of this bar's decision, so its
 		// gate capture is suspended meanwhile.
 		r.pending = nil
+		r.lastWorking = nil
 		err := r.checkWorking(ctx, true)
 		r.pending = pending
+		r.gateSet("check_working", r.lastWorking.canonical())
 		if err != nil {
 			r.setIntent("error", "check_working: "+err.Error())
 			r.finishDecision(ctx, pending)
@@ -548,6 +554,10 @@ func (r *Runner) act(ctx context.Context, sig strategy.Signal, bar market.Bar) e
 	return nil
 }
 
+// errNoQuote: the broker answered but carried no tick for the symbol, as
+// opposed to the quote read itself failing. The message is unchanged.
+var errNoQuote = errors.New("no tick")
+
 func (r *Runner) quote(ctx context.Context) (market.Tick, error) {
 	ticks, err := r.broker.Ticks(ctx)
 	if err != nil {
@@ -558,7 +568,7 @@ func (r *Runner) quote(ctx context.Context) (market.Tick, error) {
 			return t, nil
 		}
 	}
-	return market.Tick{}, fmt.Errorf("quote: no tick for %s", r.dep.Symbol)
+	return market.Tick{}, fmt.Errorf("quote: %w for %s", errNoQuote, r.dep.Symbol)
 }
 
 // deploymentKey is a short, stable stand-in for a deployment ID in order IDs.
@@ -598,11 +608,26 @@ func (r *Runner) open(ctx context.Context, tag string, side broker.Side, stopDis
 	// liveAllowed does not consult it. Recording only: a read failure is
 	// recorded, never acted on.
 	if n, err := r.store.PaperTradeCount(ctx, r.version.ID, r.dep.Symbol); err != nil {
-		r.gateSet("paper_trades_error", err.Error())
+		r.gateError("paper_trades_error", err, "read_failure")
 	} else {
 		r.gateSet("paper_trades", n)
 	}
-	ok, why := r.guard.EntriesAllowed(ctx, r.dep.Broker)
+	// Record the guard input itself (switch rows, environment switch,
+	// read failure), not only its verdict, so the decision can be
+	// re-run from the record (R3a). Guards that cannot report their
+	// input record that fact instead of a guess.
+	var ok bool
+	var why string
+	if sg, isSwitch := r.guard.(interface {
+		entriesAllowedDetail(context.Context, string) (bool, string, guardInput)
+	}); isSwitch {
+		var in guardInput
+		ok, why, in = sg.entriesAllowedDetail(ctx, r.dep.Broker)
+		r.gateSet("guard_input", guardInputCanonical(in))
+	} else {
+		ok, why = r.guard.EntriesAllowed(ctx, r.dep.Broker)
+		r.gateSet("guard_input", map[string]any{"detail_available": false})
+	}
 	r.gateSet("guard_allowed", ok)
 	r.gateSet("guard_reason", why)
 	if !ok {
@@ -641,7 +666,7 @@ func (r *Runner) open(ctx context.Context, tag string, side broker.Side, stopDis
 
 	tick, err := r.quote(ctx)
 	if err != nil {
-		r.gateSet("quote_error", err.Error())
+		r.gateError("quote_error", err, "broker_read_failure")
 		return err
 	}
 	r.gateSet("quote", quoteCanonical(tick))
@@ -672,7 +697,7 @@ func (r *Runner) open(ctx context.Context, tag string, side broker.Side, stopDis
 	}
 	created, err := r.store.CreateOrder(ctx, order)
 	if err != nil {
-		r.gateSet("create_order_error", err.Error())
+		r.gateError("create_order_error", err, "store_failure")
 		return fmt.Errorf("record order: %w", err)
 	}
 	r.noteOrderIntent(order, created)
@@ -690,7 +715,7 @@ func (r *Runner) open(ctx context.Context, tag string, side broker.Side, stopDis
 			r.setIntent("rejected", "risk_rejected: "+rej.Error())
 			return r.store.MarkOrderRejected(ctx, order.ClientOrderID, rej.Error())
 		}
-		r.gateSet("risk_error", err.Error())
+		r.gateError("risk_error", err, "other")
 		_ = r.store.MarkOrderRejected(ctx, order.ClientOrderID, err.Error())
 		return err
 	}
@@ -774,7 +799,7 @@ func (r *Runner) liveAllowed(ctx context.Context) (bool, string) {
 	}
 	n, err := r.store.PaperTradeCount(ctx, r.version.ID, r.dep.Symbol)
 	if err != nil {
-		r.gateSet("live_check_error", err.Error())
+		r.gateError("live_check_error", err, "read_failure")
 		return false, fmt.Sprintf("entry refused: paper trades of this version could not be counted (%v)", err)
 	}
 	r.gateSet("live_paper_trades", n)
@@ -788,13 +813,13 @@ func (r *Runner) liveAllowed(ctx context.Context) (bool, string) {
 func (r *Runner) checkRisk(ctx context.Context, price decimal.Decimal) error {
 	assets, err := r.broker.Assets(ctx)
 	if err != nil {
-		r.gateSet("assets_error", err.Error())
+		r.gateError("assets_error", err, "broker_read_failure")
 		return fmt.Errorf("assets: %w", err)
 	}
 	now := r.now()
 	account, global, err := r.store.Exposure(ctx, r.dep.Broker, r.dep.AccountID, risk.TradingDayStart(now), risk.TradingWeekStart(now))
 	if err != nil {
-		r.gateSet("exposure_error", err.Error())
+		r.gateError("exposure_error", err, "read_failure")
 		return fmt.Errorf("exposure: %w", err)
 	}
 	r.gateSet("risk", map[string]any{
@@ -1080,9 +1105,12 @@ func (r *Runner) close(ctx context.Context, tag, reason string) error {
 	pos := r.pos
 	r.gateSection("close")
 	r.gateSet("reason", reason)
+	// The full position entity, not only the strategy's view of it, so
+	// the close plan can be recomputed from the record (R3a).
+	r.gateSet("position", positionCanonical(pos))
 	tick, err := r.quote(ctx)
 	if err != nil {
-		r.gateSet("quote_error", err.Error())
+		r.gateError("quote_error", err, "broker_read_failure")
 		return err
 	}
 	r.gateSet("quote", quoteCanonical(tick))
@@ -1098,7 +1126,7 @@ func (r *Runner) close(ctx context.Context, tag, reason string) error {
 	stillOpen, err := r.cancelProtectiveStop(ctx)
 	if err != nil {
 		r.pendingExit = reason
-		r.gateSet("cancel_stop_error", err.Error())
+		r.gateError("cancel_stop_error", err, "broker_failure")
 		return err
 	}
 	r.gateSet("position_still_open", stillOpen)
@@ -1120,7 +1148,7 @@ func (r *Runner) close(ctx context.Context, tag, reason string) error {
 	}
 	created, err := r.store.CreateOrder(ctx, order)
 	if err != nil {
-		r.gateSet("create_order_error", err.Error())
+		r.gateError("create_order_error", err, "store_failure")
 		return fmt.Errorf("record order: %w", err)
 	}
 	r.noteOrderIntent(order, created)
