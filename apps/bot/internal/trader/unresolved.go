@@ -26,6 +26,9 @@ import (
 // account refuses a new entry. A store error refuses too (fail closed).
 func (r *Runner) entriesBlockedByUnresolved(ctx context.Context) (bool, string) {
 	orders, err := r.store.UnresolvedOrders(ctx, r.dep.Broker, r.dep.AccountID)
+	// Record the input itself (count, first order, read failure), not
+	// only the refusal message, so the decision can be re-run (R3a).
+	r.gateSet("unresolved_input", unresolvedInputCanonical(orders, err))
 	if err != nil {
 		return true, fmt.Sprintf("entry refused: unresolved orders could not be read (%v)", err)
 	}
