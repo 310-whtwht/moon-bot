@@ -25,6 +25,9 @@ def on_bar(bar, pos):
     return hold()
 `
 	h := newHarness(t, Config{Data: &pointData{}, CodeRevision: "abc123"})
+	// The production guard, so the gate record carries the guard input
+	// entity the layer-2 replay re-runs (R3c); AllowAll cannot report it.
+	withOps(h)
 	h.store.versions["v1"] = Version{ID: "v1", Type: strategy.ScriptType, Script: src}
 	h.poll(10) // warm-up on bars 0..9
 	h.poll(11) // bar 10: HOLD

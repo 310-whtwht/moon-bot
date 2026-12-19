@@ -1,6 +1,6 @@
 // Package replaycmd implements `bot replay`: re-run a deployment's
 // recorded decisions from their recorded inputs and check that the same
-// decisions come out (replay R1, layer 1 only).
+// decisions come out (replay R1 layer 1, R3c layer-2 gate).
 //
 //	bot replay -deployment <id> [-from YYYY-MM-DD] [-to YYYY-MM-DD]
 //
@@ -205,13 +205,36 @@ func printReport(out io.Writer, deploymentID string, from, to time.Time, report 
 	for _, class := range trader.ReplayClasses {
 		fmt.Fprintf(out, "  %-18s %d\n", class, report.Counts[class])
 	}
+	// Layer-2 gate breakdown. GateChecked counts only decisions whose
+	// layer 1 reproduced; a gate mismatch is already merged into the
+	// classes above, so this is a breakdown, not an additional count.
+	fmt.Fprintf(out, "gate decisions checked: %d\n", report.GateChecked)
+	for _, class := range trader.ReplayClasses {
+		fmt.Fprintf(out, "  gate_%-13s %d\n", class, report.GateCounts[class])
+	}
+	// One machine-readable summary line for the daily replay job, so it
+	// never has to guess counts out of the human-readable report.
+	fmt.Fprintf(out, "replay_counts decisions=%d matched=%d mismatched=%d input_missing=%d gate_decisions=%d gate_matched=%d gate_mismatched=%d gate_input_missing=%d\n",
+		report.Counted, report.Counts[trader.ReplayMatch],
+		report.Counted-report.Counts[trader.ReplayMatch],
+		report.Counts[trader.ReplayInputMissing],
+		report.GateChecked, report.GateCounts[trader.ReplayMatch],
+		report.GateChecked-report.GateCounts[trader.ReplayMatch],
+		report.GateCounts[trader.ReplayInputMissing])
 	for _, o := range report.Outcomes {
 		if !o.Counted || o.Class == trader.ReplayMatch {
 			continue
 		}
+		detail := o.Detail
+		if o.GateChecked && !o.GateMatched && o.GateDetail != "" {
+			detail = "gate " + string(o.GateClass) + ": " + o.GateDetail
+			if o.Detail != "" && o.Class != o.GateClass {
+				detail = o.Detail + "; " + detail
+			}
+		}
 		fmt.Fprintf(out, "%s session %s %s: %s\n",
 			o.Decision.BarTime.UTC().Format("2006-01-02 15:04:05"),
-			shortID(o.Decision.SessionID), o.Class, o.Detail)
+			shortID(o.Decision.SessionID), o.Class, detail)
 	}
 	if report.OK() {
 		fmt.Fprintln(out, "result: OK (every counted decision reproduced)")
