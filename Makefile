@@ -4,6 +4,13 @@
 -include .env
 export
 
+# Image provenance labels (docs/build-provenance.md). Exported so compose
+# forwards them as build args. Callers may override from the environment;
+# outside a git tree the value stays "unknown" rather than guessing.
+GIT_COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
+GIT_DIRTY ?= $(shell if [ -n "$$(git status --porcelain 2>/dev/null)" ]; then echo true; elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo false; else echo unknown; fi)
+export GIT_COMMIT GIT_DIRTY
+
 help: ## Show this help message
 	@echo 'Usage: make [target]'
 	@echo ''
