@@ -7,9 +7,12 @@ package trader
 // answered from the record itself (substitute Data), so a later revision
 // of the underlying series cannot change a past replay.
 //
-// Only layer 1 (the signal) is verified here. The gate (layer 2) inputs
-// are recorded but not re-executed yet; that is R3. A mismatch is
-// classified, never repaired: the record is evidence and stays as it is.
+// Layer 1 (the signal) is verified here, and layer 2 (the gate) in
+// replay_gate.go: a decision whose signal reproduces has its recorded
+// gate inputs re-run through the pure gate decisions. A decision whose
+// layer 1 already mismatches is not gate-checked, so one failure is
+// never counted twice. A mismatch is classified, never repaired: the
+// record is evidence and stays as it is.
 
 import (
 	"crypto/sha256"
@@ -74,6 +77,18 @@ type ReplayOutcome struct {
 	// matching decision as data_revision, for example).
 	Matched bool
 	Detail  string
+	// GateChecked reports whether the layer-2 gate was re-executed.
+	// It is false when layer 1 did not reproduce (the gate verdict
+	// would double-count that failure) and for rows with no decision.
+	GateChecked bool
+	// GateMatched reports whether the replayed gate reproduced the
+	// recorded intent, reason code and order plan.
+	GateMatched bool
+	// GateClass is the gate verdict in the same classification
+	// vocabulary; empty when the gate was not checked. A non-match
+	// gate class is also merged into Class.
+	GateClass  ReplayClass
+	GateDetail string
 }
 
 // ReplayReport is the result of verifying a set of recorded decisions.
@@ -85,8 +100,15 @@ type ReplayReport struct {
 	Counted int
 	// Priming is how many decisions were replayed only to prime state.
 	Priming int
-	// Counts tallies counted outcomes by class.
+	// Counts tallies counted outcomes by class. A layer-2 gate
+	// mismatch is merged into the decision's class, so it is counted
+	// here exactly once.
 	Counts map[ReplayClass]int
+	// GateChecked is how many counted decisions had their layer-2
+	// gate re-executed (layer 1 reproduced).
+	GateChecked int
+	// GateCounts tallies counted, gate-checked outcomes by gate class.
+	GateCounts map[ReplayClass]int
 }
 
 // OK reports whether every counted decision matched.
@@ -193,14 +215,19 @@ func VerifyReplay(sessions []StrategySession, decisions []DecisionRecord, opts R
 	}
 
 	report := ReplayReport{
-		Outcomes: outcomes,
-		Sessions: usedSessions,
-		Counts:   map[ReplayClass]int{},
+		Outcomes:   outcomes,
+		Sessions:   usedSessions,
+		Counts:     map[ReplayClass]int{},
+		GateCounts: map[ReplayClass]int{},
 	}
 	for _, o := range outcomes {
 		if o.Counted {
 			report.Counted++
 			report.Counts[o.Class]++
+			if o.GateChecked {
+				report.GateChecked++
+				report.GateCounts[o.GateClass]++
+			}
 		} else {
 			report.Priming++
 		}
@@ -353,6 +380,23 @@ func verifySession(sess StrategySession, decisions []DecisionRecord, idxs []int,
 			} else {
 				note(ReplayNondeterminism, "result differs: "+diff)
 			}
+		}
+
+		// Layer 2: re-execute the gate from its recorded inputs, but
+		// only when layer 1 reproduced cleanly. A layer-1 mismatch is
+		// already classified above; gate-checking it too would count
+		// one failure twice.
+		if out.Matched && class == ReplayMatch {
+			gateClass, gateMatched, gateDetail := verifyGateReplay(sess, d, sig, bar, pos, revisionDiffers)
+			out.GateChecked = true
+			out.GateMatched = gateMatched
+			out.GateClass = gateClass
+			out.GateDetail = gateDetail
+			if gateClass != ReplayMatch {
+				note(gateClass, "gate: "+gateDetail)
+			}
+		} else {
+			out.GateDetail = "gate not checked: layer 1 did not reproduce cleanly"
 		}
 
 		if opts.BarDecisions != nil && lastForBar[d.BarTime] == i {
