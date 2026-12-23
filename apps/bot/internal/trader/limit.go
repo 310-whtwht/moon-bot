@@ -45,15 +45,10 @@ type workingEntry struct {
 // placeLimit sends an entry as a limit order resting at the near side of the
 // quote (buy at BID, sell at ASK) instead of crossing the spread, and leaves
 // it waiting. The order has already passed the guard and the risk checks.
-func (r *Runner) placeLimit(ctx context.Context, tag string, order Order, tick market.Tick, stopDistance float64, reason string) error {
-	limit, plannedStop := tick.Bid, tick.Bid.Sub(decimal.NewFromFloat(stopDistance))
-	if order.Side == broker.SideSell {
-		limit, plannedStop = tick.Ask, tick.Ask.Add(decimal.NewFromFloat(stopDistance))
-	}
-	wait := r.dep.LimitWait
-	if wait <= 0 {
-		wait = defaultLimitWait
-	}
+// The limit price, planned stop and wait were decided by DecideEntryPost;
+// this executes that plan (layer 3).
+func (r *Runner) placeLimit(ctx context.Context, tag string, order Order, tick market.Tick, stopDistance float64, reason string, plan EntryOrderPlan) error {
+	limit, plannedStop, wait := plan.LimitPrice, plan.PlannedStop, plan.Wait
 	r.gateSet("entry_order", EntryLimit)
 	r.gateSet("limit_price", canonDecimal(limit))
 	r.gateSet("limit_wait_ns", int64(wait))
@@ -132,9 +127,11 @@ func (r *Runner) placeLimit(ctx context.Context, tag string, order Order, tick m
 func (r *Runner) checkWorking(ctx context.Context, force bool) error {
 	w := r.working
 	if w == nil {
+		r.noteWorkingOutcome(nil, "none", false, nil)
 		return nil
 	}
 	if !force && r.now().Sub(w.lastCheck) < workingCheckInterval {
+		r.noteWorkingOutcome(w, "continued", false, nil)
 		return nil
 	}
 
@@ -170,6 +167,9 @@ func (r *Runner) resolveWorking(ctx context.Context, force bool) error {
 		return r.fillWorking(ctx, execs, true)
 	}
 	if !force && r.now().Before(w.deadline) {
+		// Still waiting. A fills-read failure above is recorded with
+		// the outcome; it does not change the wait.
+		r.noteWorkingOutcome(w, "continued", true, err)
 		return nil
 	}
 
@@ -186,6 +186,7 @@ func (r *Runner) resolveWorking(ctx context.Context, force bool) error {
 		w.cancelFails++
 		if w.cancelFails < maxCancelAttempts && !force {
 			r.logf("%s: limit entry %s: cancel failed (%v); trying again", r.dep.Name, w.brokerOrderID, cancelErr)
+			r.noteWorkingOutcome(w, "continued", true, cancelErr)
 			return nil
 		}
 		return r.abandonWorking(ctx, fmt.Errorf("limit order %s could not be cancelled: %v", w.brokerOrderID, cancelErr))
@@ -199,6 +200,7 @@ func (r *Runner) resolveWorking(ctx context.Context, force bool) error {
 		r.logf("%s: record cancelled order: %v", r.dep.Name, err)
 	}
 	r.working = nil
+	r.noteWorkingOutcome(w, "cancelled", true, nil)
 	r.notify("cancelled", fmt.Sprintf("limit %s %s @ %s: %s", w.side, w.order.Symbol, w.limit.String(), why))
 
 	if !force && r.dep.LimitFallback == FallbackMarket {
@@ -225,6 +227,7 @@ func (r *Runner) fillWorking(ctx context.Context, execs []broker.Execution, rema
 	if err := r.store.MarkOrderFilled(ctx, order, fill); err != nil {
 		// The position is not on record: reconciliation will find it at the
 		// broker, halt new entries and call for a human.
+		r.noteWorkingOutcome(w, "error", true, err)
 		return fmt.Errorf("record fill: %w", err)
 	}
 	if partial {
@@ -238,8 +241,11 @@ func (r *Runner) fillWorking(ctx context.Context, execs []broker.Execution, rema
 		tick = market.Tick{Bid: fill.Price, Ask: fill.Price}
 	}
 	if err := r.enter(ctx, fill, w.side, tick, w.stopDistance, w.reason); err != nil {
+		r.noteWorkingOutcome(w, "error", true, err)
 		return err
 	}
+	r.noteWorkingOutcome(w, "filled", true, nil)
+	r.lastWorking.partial = partial
 	if partial && !remainderGone {
 		// Part of the order may still be working at the broker.
 		msg := fmt.Sprintf("指値注文 %s は一部だけ約定し、残りを取り消せませんでした", w.brokerOrderID)
@@ -256,6 +262,7 @@ func (r *Runner) fillWorking(ctx context.Context, execs []broker.Execution, rema
 func (r *Runner) abandonWorking(ctx context.Context, cause error) error {
 	w := r.working
 	r.working = nil
+	r.noteWorkingOutcome(w, "error", true, cause)
 	return r.unresolved(ctx, w.order, w.brokerOrderID, cause)
 }
 

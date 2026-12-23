@@ -14,6 +14,7 @@ import (
 	"github.com/moomoo-trading/bot/internal/cotcmd"
 	"github.com/moomoo-trading/bot/internal/driftcmd"
 	"github.com/moomoo-trading/bot/internal/killcmd"
+	"github.com/moomoo-trading/bot/internal/replaycmd"
 	"github.com/moomoo-trading/bot/internal/tradescmd"
 	"github.com/moomoo-trading/bot/internal/worker"
 )
@@ -29,6 +30,7 @@ func main() {
 	//   bot cot               download the CFTC positioning reports (COT)
 	//   bot drift -deployment <id>  compare a deployment's trades with a backtest
 	//   bot trades [flags]    write closed trades as CSV
+	//   bot replay -deployment <id>  verify recorded decisions reproduce (read-only)
 	if len(os.Args) > 1 {
 		commands := map[string]func(context.Context, *config.Config, []string, io.Writer) error{
 			"backfill": backfill.Run,
@@ -37,6 +39,7 @@ func main() {
 			"cot":      cotcmd.Run,
 			"drift":    driftcmd.Run,
 			"trades":   tradescmd.Run,
+			"replay":   replaycmd.Run,
 		}
 		if run, ok := commands[os.Args[1]]; ok {
 			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

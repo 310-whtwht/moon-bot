@@ -2,7 +2,6 @@ package trader
 
 import (
 	"context"
-	"fmt"
 	"time"
 )
 
@@ -37,23 +36,38 @@ type SwitchGuard struct {
 	EnvActive bool
 }
 
+// guardInput is what a guard decision was made from, for replay recording
+// (R3a): the environment switch, the switch rows as read, and whether the
+// rows could be read at all. Recording only; the decision is unchanged.
+type guardInput struct {
+	EnvActive bool
+	// SwitchesRead is false when the environment switch short-circuited
+	// before the store was consulted, so "no rows" and "rows not read"
+	// stay distinguishable in the record.
+	SwitchesRead bool
+	Switches     []KillSwitch
+	ReadErr      error
+}
+
 func (g SwitchGuard) EntriesAllowed(ctx context.Context, brokerName string) (bool, string) {
-	if g.EnvActive {
-		return false, "kill switch (KILL_SWITCH environment variable)"
-	}
-	switches, err := g.Store.KillSwitches(ctx)
-	if err != nil {
-		// Fail closed: not knowing the switch state must not allow trading.
-		return false, fmt.Sprintf("kill switch state unknown: %v", err)
-	}
-	for _, k := range switches {
-		if k.covers(brokerName) {
-			reason := k.Reason
-			if reason == "" {
-				reason = "no reason given"
-			}
-			return false, fmt.Sprintf("kill switch %s (%s)", k.Scope, reason)
+	allowed, reason, _ := g.entriesAllowedDetail(ctx, brokerName)
+	return allowed, reason
+}
+
+// entriesAllowedDetail is EntriesAllowed plus the input it decided from.
+// Fetching (including the environment short-circuit, which never reads
+// the store) stays here; the verdict is decideGuard.
+func (g SwitchGuard) entriesAllowedDetail(ctx context.Context, brokerName string) (bool, string, guardInput) {
+	in := guardInput{EnvActive: g.EnvActive}
+	if !g.EnvActive {
+		switches, err := g.Store.KillSwitches(ctx)
+		in.SwitchesRead = true
+		if err != nil {
+			in.ReadErr = err
+		} else {
+			in.Switches = switches
 		}
 	}
-	return true, ""
+	allowed, reason := decideGuard(in, brokerName)
+	return allowed, reason, in
 }

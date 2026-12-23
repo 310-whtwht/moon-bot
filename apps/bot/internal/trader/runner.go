@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/moomoo-trading/core/broker"
-	"github.com/moomoo-trading/core/broker/paper"
 	"github.com/moomoo-trading/core/market"
 	"github.com/moomoo-trading/core/risk"
 	"github.com/moomoo-trading/core/strategy"
@@ -110,6 +109,9 @@ type Runner struct {
 	sessionID string
 	dataRec   *recordingData
 	pending   *pendingDecision
+	// lastWorking is the latest working-entry resolution, for replay
+	// recording of the bar decision that forced it (R3a).
+	lastWorking *workingOutcome
 	// replayFailures counts replay recording failures. Recording never
 	// blocks trading; the count is logged with each failure.
 	replayFailures int
@@ -216,29 +218,34 @@ func (r *Runner) Poll(ctx context.Context) error {
 		r.pending = pending
 		r.outcomes = nil
 		r.decision = &decision
+		// Strategy error, then Hold, then freshness (DecideFreshness).
+		// The clock is read only when the decision asks for it, after
+		// the error and Hold checks, exactly once, as before.
+		freshIn := FreshnessInput{
+			DeploymentName: r.dep.Name, Action: sig.Action,
+			BarOpenTime: bar.OpenTime, BarLen: barLen,
+			Index: i, BatchLen: len(bars), MaxSignalAge: r.cfg.MaxSignalAge,
+		}
 		if f, ok := r.strat.(strategy.Failer); ok && f.Err() != nil {
-			// The strategy has stopped deciding (it only holds from here on):
-			// say so once, loudly. An open position keeps its stop-loss.
-			if msg := f.Err().Error(); msg != r.strategyErr {
-				r.strategyErr = msg
-				r.notify("error", "strategy stopped: "+msg)
-			}
-			r.setIntent("strategy_error", f.Err().Error())
+			freshIn.StrategyErr = f.Err()
+			freshIn.StrategyErrReported = f.Err().Error() == r.strategyErr
+		}
+		fresh := DecideFreshness(freshIn)
+		if fresh.Need == needNow {
+			now := r.now()
+			freshIn.Now = &now
+			fresh = DecideFreshness(freshIn)
+		}
+		if fresh.RecordFreshness {
+			r.gateSet("bar_age_ns", int64(fresh.Age))
+			r.gateSet("fresh", fresh.Fresh)
+		}
+		_ = r.runGateEffects(ctx, "", fresh.Effects)
+		switch fresh.Outcome {
+		case freshnessStrategyError, freshnessHold:
 			r.finishDecision(ctx, pending)
 			continue
-		}
-		if sig.Action == strategy.Hold {
-			r.finishDecision(ctx, pending)
-			continue
-		}
-		age := r.now().Sub(bar.OpenTime.Add(barLen))
-		r.gateSet("bar_age_ns", int64(age))
-		r.gateSet("fresh", i == len(bars)-1 && age <= r.cfg.MaxSignalAge)
-		if i != len(bars)-1 || age > r.cfg.MaxSignalAge {
-			r.logf("%s: skipped stale %s signal from bar %s (closed %s ago)",
-				r.dep.Name, sig.Action, bar.OpenTime.Format(time.RFC3339), age.Round(time.Second))
-			r.note("skipped", fmt.Sprintf("stale signal (bar closed %s ago)", age.Round(time.Second)))
-			r.setIntent("skipped", "stale_signal")
+		case freshnessStale:
 			r.recordResult(ctx, decision)
 			r.finishDecision(ctx, pending)
 			continue
@@ -247,8 +254,10 @@ func (r *Runner) Poll(ctx context.Context) error {
 		// Resolving the old entry is not part of this bar's decision, so its
 		// gate capture is suspended meanwhile.
 		r.pending = nil
+		r.lastWorking = nil
 		err := r.checkWorking(ctx, true)
 		r.pending = pending
+		r.gateSet("check_working", r.lastWorking.canonical())
 		if err != nil {
 			r.setIntent("error", "check_working: "+err.Error())
 			r.finishDecision(ctx, pending)
@@ -548,6 +557,10 @@ func (r *Runner) act(ctx context.Context, sig strategy.Signal, bar market.Bar) e
 	return nil
 }
 
+// errNoQuote: the broker answered but carried no tick for the symbol, as
+// opposed to the quote read itself failing. The message is unchanged.
+var errNoQuote = errors.New("no tick")
+
 func (r *Runner) quote(ctx context.Context) (market.Tick, error) {
 	ticks, err := r.broker.Ticks(ctx)
 	if err != nil {
@@ -558,7 +571,7 @@ func (r *Runner) quote(ctx context.Context) (market.Tick, error) {
 			return t, nil
 		}
 	}
-	return market.Tick{}, fmt.Errorf("quote: no tick for %s", r.dep.Symbol)
+	return market.Tick{}, fmt.Errorf("quote: %w for %s", errNoQuote, r.dep.Symbol)
 }
 
 // deploymentKey is a short, stable stand-in for a deployment ID in order IDs.
@@ -588,81 +601,103 @@ func (r *Runner) open(ctx context.Context, tag string, side broker.Side, stopDis
 	r.gateSet("stop_distance", canonFloat(stopDistance))
 	r.gateSet("at_market", atMarket)
 	r.gateSet("deployment_enabled", r.dep.Enabled)
-	if !r.dep.Enabled {
-		r.logf("%s: entry skipped (deployment disabled)", r.dep.Name)
-		r.note("skipped", "deployment disabled")
-		r.setIntent("skipped", "deployment_disabled")
-		return nil
-	}
-	// Paper trade count is gate evidence even on the paper broker, where
-	// liveAllowed does not consult it. Recording only: a read failure is
-	// recorded, never acted on.
-	if n, err := r.store.PaperTradeCount(ctx, r.version.ID, r.dep.Symbol); err != nil {
-		r.gateSet("paper_trades_error", err.Error())
-	} else {
-		r.gateSet("paper_trades", n)
-	}
-	ok, why := r.guard.EntriesAllowed(ctx, r.dep.Broker)
-	r.gateSet("guard_allowed", ok)
-	r.gateSet("guard_reason", why)
-	if !ok {
-		r.notify("skipped", "entry blocked: "+why)
-		r.setIntent("skipped", "entry_blocked_guard")
-		return nil
-	}
-	// An unresolved order on the account blocks new entries even after the
-	// kill switch is released. Exits never pass through here.
-	blocked, why := r.entriesBlockedByUnresolved(ctx)
-	r.gateSet("unresolved_blocked", blocked)
-	r.gateSet("unresolved_reason", why)
-	if blocked {
-		r.notify("skipped", why)
-		r.setIntent("skipped", "entry_blocked_unresolved")
-		return nil
-	}
-	if stopDistance <= 0 {
-		r.notify("skipped", "entry without a valid stop-loss was refused")
-		r.setIntent("skipped", "invalid_stop_loss")
-		return nil
-	}
-	r.gateSet("units", canonDecimal(r.dep.Units))
-	r.gateSet("hard_max_live_units", HardMaxLiveUnits)
-	if r.dep.Broker != paper.BrokerName && r.dep.Units.GreaterThan(decimal.NewFromInt(HardMaxLiveUnits)) {
-		r.notify("skipped", fmt.Sprintf("entry refused: %s units exceeds the hard cap of %d for real-money brokers",
-			r.dep.Units.String(), HardMaxLiveUnits))
-		r.setIntent("skipped", "hard_cap_exceeded")
-		return nil
-	}
-	if ok, why := r.liveAllowed(ctx); !ok {
-		r.notify("skipped", why)
-		r.setIntent("skipped", "live_not_allowed")
-		return nil
-	}
 
-	tick, err := r.quote(ctx)
-	if err != nil {
-		r.gateSet("quote_error", err.Error())
+	// Pre-order gate (DecideEntryPre), staged: each input is fetched
+	// only when the decision reaches it, in the previous order, with
+	// the same gate recording at fetch time. In particular the quote
+	// is read only after the guard, unresolved-order, stop-distance,
+	// hard-cap and live checks pass.
+	preIn := EntryPreInput{
+		DeploymentName: r.dep.Name, Enabled: r.dep.Enabled, Side: side,
+		StopDistance: stopDistance, Broker: r.dep.Broker,
+		Units: r.dep.Units, MaxSpread: r.dep.MaxSpread,
+	}
+	var pre EntryPreDecision
+	recordedUnits, recordedSpread := false, false
+	for {
+		pre = DecideEntryPre(preIn)
+		if pre.RecordUnits && !recordedUnits {
+			recordedUnits = true
+			r.gateSet("units", canonDecimal(r.dep.Units))
+			r.gateSet("hard_max_live_units", HardMaxLiveUnits)
+		}
+		if pre.RecordSpread && !recordedSpread {
+			recordedSpread = true
+			r.gateSet("spread", canonDecimal(pre.Plan.Spread))
+			r.gateSet("max_spread", canonDecimal(r.dep.MaxSpread))
+		}
+		switch pre.Need {
+		case needNone:
+		case needPaperTrades:
+			// Paper trade count is gate evidence even on the paper
+			// broker, where the live check does not consult it.
+			// Recording only: a read failure is recorded, never
+			// acted on.
+			n, err := r.store.PaperTradeCount(ctx, r.version.ID, r.dep.Symbol)
+			if err != nil {
+				r.gateError("paper_trades_error", err, "read_failure")
+			} else {
+				r.gateSet("paper_trades", n)
+			}
+			preIn.PaperTrades = &paperTradesFetch{Count: n, Err: err}
+			continue
+		case needGuard:
+			// Record the guard input itself (switch rows, environment
+			// switch, read failure), not only its verdict, so the
+			// decision can be re-run from the record (R3a). Guards
+			// that cannot report their input record that fact
+			// instead of a guess.
+			var ok bool
+			var why string
+			if sg, isSwitch := r.guard.(interface {
+				entriesAllowedDetail(context.Context, string) (bool, string, guardInput)
+			}); isSwitch {
+				var in guardInput
+				ok, why, in = sg.entriesAllowedDetail(ctx, r.dep.Broker)
+				r.gateSet("guard_input", guardInputCanonical(in))
+			} else {
+				ok, why = r.guard.EntriesAllowed(ctx, r.dep.Broker)
+				r.gateSet("guard_input", map[string]any{"detail_available": false})
+			}
+			r.gateSet("guard_allowed", ok)
+			r.gateSet("guard_reason", why)
+			preIn.Guard = &verdictFetch{Allowed: ok, Reason: why}
+			continue
+		case needUnresolved:
+			// An unresolved order on the account blocks new entries
+			// even after the kill switch is released. Exits never
+			// pass through here.
+			blocked, why := r.entriesBlockedByUnresolved(ctx)
+			r.gateSet("unresolved_blocked", blocked)
+			r.gateSet("unresolved_reason", why)
+			preIn.Unresolved = &verdictFetch{Allowed: !blocked, Reason: why}
+			continue
+		case needLive:
+			ok, why := r.liveAllowed(ctx)
+			preIn.Live = &verdictFetch{Allowed: ok, Reason: why}
+			continue
+		case needQuote:
+			tick, err := r.quote(ctx)
+			if err == nil {
+				r.gateSet("quote", quoteCanonical(tick))
+			}
+			preIn.Quote = &quoteFetch{Tick: tick, Err: err}
+			continue
+		default:
+			return fmt.Errorf("entry gate: unexpected input request %s", pre.Need)
+		}
+		break
+	}
+	if err := r.runGateEffects(ctx, "", pre.Effects); err != nil {
 		return err
 	}
-	r.gateSet("quote", quoteCanonical(tick))
-	if tick.Status != market.StatusOpen {
-		r.logf("%s: entry skipped (market %s)", r.dep.Name, tick.Status)
-		r.note("skipped", fmt.Sprintf("market %s", tick.Status))
-		r.setIntent("skipped", "market_not_open")
+	if pre.Err != nil {
+		return pre.Err
+	}
+	if !pre.Proceed {
 		return nil
 	}
-	spread := tick.Ask.Sub(tick.Bid)
-	r.gateSet("spread", canonDecimal(spread))
-	r.gateSet("max_spread", canonDecimal(r.dep.MaxSpread))
-	if r.dep.MaxSpread.IsPositive() && spread.GreaterThan(r.dep.MaxSpread) {
-		r.notify("skipped", fmt.Sprintf("spread %s is wider than the limit %s", spread.String(), r.dep.MaxSpread.String()))
-		r.setIntent("skipped", "spread_too_wide")
-		return nil
-	}
-	price := tick.Ask
-	if side == broker.SideSell {
-		price = tick.Bid
-	}
+	tick, price := pre.Plan.Tick, pre.Plan.Price
 
 	order := Order{
 		ClientOrderID: r.clientOrderID(tag, "open"), DeploymentID: r.dep.ID,
@@ -670,33 +705,50 @@ func (r *Runner) open(ctx context.Context, tag string, side broker.Side, stopDis
 		StrategyID: r.dep.StrategyID, StrategyVersionID: r.version.ID,
 		Symbol: r.dep.Symbol, Side: side, SettleType: "open", Units: r.dep.Units,
 	}
-	created, err := r.store.CreateOrder(ctx, order)
-	if err != nil {
-		r.gateSet("create_order_error", err.Error())
-		return fmt.Errorf("record order: %w", err)
+
+	// Post-order gate (DecideEntryPost), staged the same way: assets
+	// and exposure are read only after the order row was created, and
+	// not at all when the row already exists.
+	postIn := EntryPostInput{
+		DeploymentName: r.dep.Name, ClientOrderID: order.ClientOrderID,
+		Side: side, Units: r.dep.Units, Symbol: r.dep.Symbol, Price: price,
+		Tick: tick, StopDistance: stopDistance,
+		EntryOrder: r.dep.EntryOrder, AtMarket: atMarket, LimitWait: r.dep.LimitWait,
+		Leverage: r.cfg.Leverage, MarginBuffer: r.cfg.MarginBuffer,
+		AccountLimits: r.cfg.AccountLimits, GlobalLimits: r.cfg.GlobalLimits,
 	}
-	r.noteOrderIntent(order, created)
-	if !created {
-		r.logf("%s: order %s already exists, not sending again", r.dep.Name, order.ClientOrderID)
-		r.note("skipped", "this decision was already acted on")
-		r.setIntent("skipped", "already_acted")
+	var post EntryPostDecision
+	for {
+		post = DecideEntryPost(postIn)
+		switch post.Need {
+		case needNone:
+		case needCreateOrder:
+			created, err := r.store.CreateOrder(ctx, order)
+			if err == nil {
+				r.noteOrderIntent(order, created)
+			}
+			postIn.Create = &createOrderFetch{Created: created, Err: err}
+			continue
+		case needRiskInputs:
+			postIn.RiskInputs = r.fetchRiskInputs(ctx, price)
+			continue
+		default:
+			return fmt.Errorf("entry gate: unexpected input request %s", post.Need)
+		}
+		break
+	}
+	if err := r.runGateEffects(ctx, order.ClientOrderID, post.Effects); err != nil {
+		return err
+	}
+	if post.Err != nil {
+		return post.Err
+	}
+	if !post.Proceed {
 		return nil
 	}
 
-	if err := r.checkRisk(ctx, price); err != nil {
-		var rej *risk.Rejection
-		if errors.As(err, &rej) {
-			r.notify("rejected", rej.Error())
-			r.setIntent("rejected", "risk_rejected: "+rej.Error())
-			return r.store.MarkOrderRejected(ctx, order.ClientOrderID, rej.Error())
-		}
-		r.gateSet("risk_error", err.Error())
-		_ = r.store.MarkOrderRejected(ctx, order.ClientOrderID, err.Error())
-		return err
-	}
-
-	if r.dep.EntryOrder == EntryLimit && !atMarket {
-		return r.placeLimit(ctx, tag, order, tick, stopDistance, reason)
+	if post.Plan.Limit {
+		return r.placeLimit(ctx, tag, order, tick, stopDistance, reason, post.Plan)
 	}
 
 	fill, err := r.send(ctx, order, func() (broker.OrderAck, error) {
@@ -762,40 +814,38 @@ func expectedFill(side broker.Side, tick market.Tick) decimal.Decimal {
 	return tick.Ask
 }
 
-// liveAllowed refuses entries on a real-money broker until the strategy
-// version has enough closed paper trades on the same symbol. A count that
-// cannot be read refuses too.
+// liveAllowed fetches the paper-trade count (only when the check
+// applies) and records it; the verdict itself is decideLiveAllowed.
 func (r *Runner) liveAllowed(ctx context.Context) (bool, string) {
 	need := r.cfg.LiveMinPaperTrades
 	r.gateSet("live_min_paper_trades", need)
-	if r.dep.Broker == paper.BrokerName || need <= 0 {
+	if !liveCheckApplicable(r.dep.Broker, need) {
 		r.gateSet("live_check", "not_applicable")
-		return true, ""
+		return decideLiveAllowed(r.dep.Broker, need, r.version.ID, r.dep.Symbol, 0, nil)
 	}
 	n, err := r.store.PaperTradeCount(ctx, r.version.ID, r.dep.Symbol)
 	if err != nil {
-		r.gateSet("live_check_error", err.Error())
-		return false, fmt.Sprintf("entry refused: paper trades of this version could not be counted (%v)", err)
+		r.gateError("live_check_error", err, "read_failure")
+	} else {
+		r.gateSet("live_paper_trades", n)
 	}
-	r.gateSet("live_paper_trades", n)
-	if n < need {
-		return false, fmt.Sprintf("entry refused: version %s has %d closed paper trades on %s; %d are required before real-money trading",
-			r.version.ID, n, r.dep.Symbol, need)
-	}
-	return true, ""
+	return decideLiveAllowed(r.dep.Broker, need, r.version.ID, r.dep.Symbol, n, err)
 }
 
-func (r *Runner) checkRisk(ctx context.Context, price decimal.Decimal) error {
+// fetchRiskInputs reads assets, then exposure, recording each failure and
+// the risk snapshot exactly where checkRisk used to; the risk verdict
+// itself is risk.CheckOpen inside DecideEntryPost.
+func (r *Runner) fetchRiskInputs(ctx context.Context, price decimal.Decimal) *riskInputsFetch {
 	assets, err := r.broker.Assets(ctx)
 	if err != nil {
-		r.gateSet("assets_error", err.Error())
-		return fmt.Errorf("assets: %w", err)
+		r.gateError("assets_error", err, "broker_read_failure")
+		return &riskInputsFetch{Err: fmt.Errorf("assets: %w", err)}
 	}
 	now := r.now()
 	account, global, err := r.store.Exposure(ctx, r.dep.Broker, r.dep.AccountID, risk.TradingDayStart(now), risk.TradingWeekStart(now))
 	if err != nil {
-		r.gateSet("exposure_error", err.Error())
-		return fmt.Errorf("exposure: %w", err)
+		r.gateError("exposure_error", err, "read_failure")
+		return &riskInputsFetch{Err: fmt.Errorf("exposure: %w", err)}
 	}
 	r.gateSet("risk", map[string]any{
 		"price":              canonDecimal(price),
@@ -811,11 +861,7 @@ func (r *Runner) checkRisk(ctx context.Context, price decimal.Decimal) error {
 		"trading_week_start": canonTime(risk.TradingWeekStart(now)),
 		"risk_checked_at":    canonTime(now),
 	})
-	return risk.CheckOpen(risk.OpenRequest{
-		Symbol: r.dep.Symbol, Units: r.dep.Units.InexactFloat64(), Price: price.InexactFloat64(),
-		Leverage: r.cfg.Leverage, AvailableMarginJPY: assets.AvailableMargin.InexactFloat64(),
-		MarginBuffer: r.cfg.MarginBuffer,
-	}, r.cfg.AccountLimits, r.cfg.GlobalLimits, account, global)
+	return &riskInputsFetch{Assets: assets, Account: account, Global: global}
 }
 
 // errUnresolved: the order was sent but nobody can tell whether it executed.
@@ -1080,56 +1126,68 @@ func (r *Runner) close(ctx context.Context, tag, reason string) error {
 	pos := r.pos
 	r.gateSection("close")
 	r.gateSet("reason", reason)
-	tick, err := r.quote(ctx)
-	if err != nil {
-		r.gateSet("quote_error", err.Error())
-		return err
+	// The full position entity, not only the strategy's view of it, so
+	// the close plan can be recomputed from the record (R3a).
+	r.gateSet("position", positionCanonical(pos))
+
+	// Close gate (DecideClose), staged: quote, market open,
+	// protective-stop cancel, order row, each fetched only when the
+	// decision reaches it.
+	in := CloseInput{
+		DeploymentName: r.dep.Name, Reason: reason,
+		PendingExitBefore: r.pendingExit,
+		PositionSide:      pos.Side, PositionUnits: pos.Units,
+		ClientOrderID: r.clientOrderID(tag, "close"),
 	}
-	r.gateSet("quote", quoteCanonical(tick))
-	if tick.Status != market.StatusOpen {
-		if r.pendingExit != reason { // log once, not on every retry
-			r.logf("%s: exit (%s) deferred, market %s; will retry", r.dep.Name, reason, tick.Status)
+	var order Order
+	var decision CloseDecision
+	for {
+		decision = DecideClose(in)
+		switch decision.Need {
+		case needNone:
+		case needQuote:
+			tick, err := r.quote(ctx)
+			if err == nil {
+				r.gateSet("quote", quoteCanonical(tick))
+			}
+			in.Quote = &quoteFetch{Tick: tick, Err: err}
+			continue
+		case needCancelStop:
+			stillOpen, err := r.cancelProtectiveStop(ctx)
+			if err == nil {
+				r.gateSet("position_still_open", stillOpen)
+			}
+			in.CancelStop = &cancelStopFetch{StillOpen: stillOpen, Err: err}
+			continue
+		case needCreateOrder:
+			order = Order{
+				ClientOrderID: in.ClientOrderID, DeploymentID: r.dep.ID,
+				Broker: pos.Broker, AccountID: pos.AccountID,
+				StrategyID: pos.StrategyID, StrategyVersionID: pos.StrategyVersionID,
+				Symbol: pos.Symbol, Side: decision.Plan.Side, SettleType: "close", Units: pos.Units,
+				BrokerPositionID: pos.BrokerPositionID,
+			}
+			created, err := r.store.CreateOrder(ctx, order)
+			if err == nil {
+				r.noteOrderIntent(order, created)
+			}
+			in.Create = &createOrderFetch{Created: created, Err: err}
+			continue
+		default:
+			return fmt.Errorf("close gate: unexpected input request %s", decision.Need)
 		}
-		r.pendingExit = reason
-		r.setIntent("skipped", "market_closed_deferred")
-		return nil
+		break
 	}
-
-	stillOpen, err := r.cancelProtectiveStop(ctx)
-	if err != nil {
-		r.pendingExit = reason
-		r.gateSet("cancel_stop_error", err.Error())
+	if err := r.runGateEffects(ctx, in.ClientOrderID, decision.Effects); err != nil {
 		return err
 	}
-	r.gateSet("position_still_open", stillOpen)
-	if !stillOpen {
-		r.setIntent("skipped", "position_already_closed")
+	if decision.Err != nil {
+		return decision.Err
+	}
+	if !decision.Proceed {
 		return nil
 	}
-
-	side := broker.SideSell
-	if pos.Side == broker.SideSell {
-		side = broker.SideBuy
-	}
-	order := Order{
-		ClientOrderID: r.clientOrderID(tag, "close"), DeploymentID: r.dep.ID,
-		Broker: pos.Broker, AccountID: pos.AccountID,
-		StrategyID: pos.StrategyID, StrategyVersionID: pos.StrategyVersionID,
-		Symbol: pos.Symbol, Side: side, SettleType: "close", Units: pos.Units,
-		BrokerPositionID: pos.BrokerPositionID,
-	}
-	created, err := r.store.CreateOrder(ctx, order)
-	if err != nil {
-		r.gateSet("create_order_error", err.Error())
-		return fmt.Errorf("record order: %w", err)
-	}
-	r.noteOrderIntent(order, created)
-	if !created {
-		r.logf("%s: order %s already exists, not sending again", r.dep.Name, order.ClientOrderID)
-		r.note("skipped", "this decision was already acted on")
-		r.setIntent("skipped", "already_acted")
-		return nil
-	}
+	side, tick := decision.Plan.Side, decision.Plan.Tick
 
 	fill, err := r.send(ctx, order, func() (broker.OrderAck, error) {
 		return r.broker.PlaceClose(ctx, broker.CloseOrder{
