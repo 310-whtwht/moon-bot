@@ -26,6 +26,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -33,6 +34,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/moomoo-trading/core/broker"
 	"github.com/moomoo-trading/core/market"
 	"github.com/moomoo-trading/core/risk"
 	"github.com/moomoo-trading/core/strategy"
@@ -453,6 +455,9 @@ func (r *Runner) beginDecision(bar market.Bar, view *strategy.Position, sig stra
 			"deployment":        deploymentCanonical(r.dep),
 			"working_entry":     r.working != nil,
 			"max_signal_age_ns": int64(r.cfg.MaxSignalAge),
+			// R3a: the deferred-exit state around this decision. The
+			// after value is stamped in finishDecision.
+			"pending_exit_before": r.pendingExit,
 		}
 	}
 	return p
@@ -540,6 +545,9 @@ func (r *Runner) finishDecision(ctx context.Context, p *pendingDecision) {
 			p.rec.IntentClass, p.rec.IntentReason = "error", "unclassified"
 		}
 	}
+	if p.gate != nil {
+		p.gate["pending_exit_after"] = r.pendingExit
+	}
 	rec, ok := r.replayRecorder()
 	if !ok {
 		return
@@ -591,4 +599,163 @@ func exposureCanonical(e risk.Exposure) map[string]any {
 		"daily_pnl_jpy":  canonFloat(e.DailyPnLJPY),
 		"weekly_pnl_jpy": canonFloat(e.WeeklyPnLJPY),
 	}
+}
+
+// --- R3a: gate input entities and error kinds ------------------------------
+//
+// R0 recorded some gate outcomes only as strings (guard_reason,
+// unresolved_reason, *_error). A string cannot be parsed back into the
+// input the decision was made from, and must not be: replay would break
+// silently when a message changes. R3a records the entities themselves —
+// guard input, unresolved orders, the position, the working-entry
+// resolution, pendingExit before/after — plus a kind code beside every
+// recorded error string. Recording only; no decision path changes.
+
+// errorKind classifies a recorded error without depending on its message.
+// fallback is the caller's context (what operation failed); recognised
+// sentinel errors win over it.
+func errorKind(err error, fallback string) string {
+	switch {
+	case errors.Is(err, broker.ErrUnknownResult), errors.Is(err, errUnresolved):
+		return "unknown_result"
+	case errors.Is(err, errPartialFill):
+		return "partial_fill"
+	case errors.Is(err, errNoQuote):
+		return "no_quote"
+	case errors.Is(err, broker.ErrNotSupported):
+		return "not_supported"
+	case errors.Is(err, broker.ErrNoData):
+		return "no_data"
+	case fallback != "":
+		return fallback
+	default:
+		return "other"
+	}
+}
+
+// gateError records an error string and its kind code side by side:
+// "<key>" and "<key>_kind".
+func (r *Runner) gateError(key string, err error, fallback string) {
+	r.gateSet(key, err.Error())
+	r.gateSet(key+"_kind", errorKind(err, fallback))
+}
+
+func guardInputCanonical(in guardInput) map[string]any {
+	switches := make([]any, 0, len(in.Switches))
+	for _, k := range in.Switches {
+		switches = append(switches, map[string]any{
+			"scope":           k.Scope,
+			"active":          k.Active,
+			"close_positions": k.ClosePositions,
+			"reason":          k.Reason,
+		})
+	}
+	m := map[string]any{
+		"detail_available": true,
+		"env_active":       in.EnvActive,
+		"switches_read":    in.SwitchesRead,
+		"switches":         switches,
+	}
+	if in.ReadErr != nil {
+		m["read_error"] = in.ReadErr.Error()
+		m["read_error_kind"] = errorKind(in.ReadErr, "read_failure")
+	}
+	return m
+}
+
+// unresolvedInputCanonical is the unresolved-order input an entry decision
+// was made from: the count (the decision itself is only empty-or-not) and
+// the first order, which is the one the refusal message names.
+func unresolvedInputCanonical(orders []UnresolvedOrder, readErr error) map[string]any {
+	m := map[string]any{"count": len(orders), "first": nil}
+	if len(orders) > 0 {
+		o := orders[0]
+		m["first"] = map[string]any{
+			"client_order_id": o.ClientOrderID,
+			"settle_type":     o.SettleType,
+			"side":            string(o.Side),
+			"symbol":          o.Symbol,
+			"status":          o.Status,
+		}
+	}
+	if readErr != nil {
+		m["read_error"] = readErr.Error()
+		m["read_error_kind"] = errorKind(readErr, "read_failure")
+	}
+	return m
+}
+
+// positionCanonical is the full position entity a close decision acts on,
+// beyond the strategy's position view (side, entry price, entry time).
+func positionCanonical(pos *Position) any {
+	if pos == nil {
+		return nil
+	}
+	return map[string]any{
+		"id":                  pos.ID,
+		"deployment_id":       pos.DeploymentID,
+		"broker":              pos.Broker,
+		"account_id":          pos.AccountID,
+		"broker_position_id":  pos.BrokerPositionID,
+		"symbol":              pos.Symbol,
+		"side":                string(pos.Side),
+		"units":               canonDecimal(pos.Units),
+		"open_price":          canonDecimal(pos.OpenPrice),
+		"stop_price":          canonDecimal(pos.StopPrice),
+		"expected_open_price": canonDecimal(pos.ExpectedOpenPrice),
+		"stop_order_id":       pos.StopOrderID,
+		"fees":                canonDecimal(pos.Fees),
+		"strategy_id":         pos.StrategyID,
+		"strategy_version_id": pos.StrategyVersionID,
+		"opened_at":           canonTime(pos.OpenedAt),
+	}
+}
+
+// workingOutcome is how a waiting limit entry resolved, for replay
+// recording: filled, cancelled, continued (still waiting) or error, or
+// none when there was no waiting entry to resolve.
+type workingOutcome struct {
+	target  *workingEntry
+	outcome string
+	checked bool // the broker was actually asked (not throttled, not absent)
+	partial bool
+	err     error
+}
+
+func (o *workingOutcome) canonical() map[string]any {
+	if o == nil {
+		return map[string]any{"target_present": false, "outcome": "none", "checked": false, "target": nil}
+	}
+	m := map[string]any{
+		"target_present": o.target != nil,
+		"outcome":        o.outcome,
+		"checked":        o.checked,
+		"target":         nil,
+	}
+	if o.target != nil {
+		w := o.target
+		m["target"] = map[string]any{
+			"client_order_id": w.order.ClientOrderID,
+			"broker_order_id": w.brokerOrderID,
+			"side":            string(w.side),
+			"symbol":          w.order.Symbol,
+			"limit_price":     canonDecimal(w.limit),
+			"wait_ns":         int64(w.wait),
+			"deadline":        canonTime(w.deadline),
+		}
+	}
+	if o.outcome == "filled" {
+		m["partial"] = o.partial
+	}
+	if o.err != nil {
+		m["error"] = o.err.Error()
+		m["error_kind"] = errorKind(o.err, "other")
+	}
+	return m
+}
+
+// noteWorkingOutcome remembers the latest working-entry resolution so the
+// bar decision that forced it can record it. Recording only.
+func (r *Runner) noteWorkingOutcome(w *workingEntry, outcome string, checked bool, err error) {
+	r.lastWorking = &workingOutcome{target: w, outcome: outcome, checked: checked, err: err}
 }
