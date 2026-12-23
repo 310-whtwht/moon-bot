@@ -44,6 +44,10 @@ type Config struct {
 	// strategy version has this many closed paper trades on the same symbol.
 	// Zero turns the check off.
 	LiveMinPaperTrades int
+	// CodeRevision is the git revision of the running code, recorded on
+	// each strategy session for replay. Empty records as "unknown"; it is
+	// never guessed.
+	CodeRevision string
 }
 
 // HardMaxLiveUnits caps the size of any order sent to a real-money broker,
@@ -97,9 +101,21 @@ type Runner struct {
 	mu      sync.Mutex
 	strat   strategy.Strategy
 	version Version
-	lastBar time.Time // open time of the last bar fed to the strategy
-	pos     *Position
-	loaded  bool
+	// resolvedParams are the parameters the current strategy instance was
+	// created with (defaults applied), for replay recording.
+	resolvedParams strategy.Params
+	// sessionID identifies the current strategy instance in replay
+	// records; dataRec remembers the data(name) answers of the bar being
+	// judged; pending is that bar's decision record while the gate runs.
+	sessionID string
+	dataRec   *recordingData
+	pending   *pendingDecision
+	// replayFailures counts replay recording failures. Recording never
+	// blocks trading; the count is logged with each failure.
+	replayFailures int
+	lastBar        time.Time // open time of the last bar fed to the strategy
+	pos            *Position
+	loaded         bool
 	// pendingExit is the reason of an exit that could not be executed yet
 	// (market closed, broker error). It is retried on every poll and tick.
 	// working is a limit entry waiting for its fill (nil when there is none).
@@ -191,9 +207,13 @@ func (r *Runner) Poll(ctx context.Context) error {
 	}
 	r.barsFetchedAt = r.now()
 	for i, bar := range bars {
-		sig := r.strat.OnBar(toStrategyBar(bar), r.view())
+		view := r.view()
+		r.dataRecorder().reset()
+		sig := r.strat.OnBar(toStrategyBar(bar), view)
 		r.lastBar = bar.OpenTime
 		decision := r.logBar(ctx, bar, sig)
+		pending := r.beginDecision(bar, view, sig, decision.Detail, i, len(bars))
+		r.pending = pending
 		r.outcomes = nil
 		r.decision = &decision
 		if f, ok := r.strat.(strategy.Failer); ok && f.Err() != nil {
@@ -203,32 +223,48 @@ func (r *Runner) Poll(ctx context.Context) error {
 				r.strategyErr = msg
 				r.notify("error", "strategy stopped: "+msg)
 			}
+			r.setIntent("strategy_error", f.Err().Error())
+			r.finishDecision(ctx, pending)
 			continue
 		}
 		if sig.Action == strategy.Hold {
+			r.finishDecision(ctx, pending)
 			continue
 		}
 		age := r.now().Sub(bar.OpenTime.Add(barLen))
+		r.gateSet("bar_age_ns", int64(age))
+		r.gateSet("fresh", i == len(bars)-1 && age <= r.cfg.MaxSignalAge)
 		if i != len(bars)-1 || age > r.cfg.MaxSignalAge {
 			r.logf("%s: skipped stale %s signal from bar %s (closed %s ago)",
 				r.dep.Name, sig.Action, bar.OpenTime.Format(time.RFC3339), age.Round(time.Second))
 			r.note("skipped", fmt.Sprintf("stale signal (bar closed %s ago)", age.Round(time.Second)))
+			r.setIntent("skipped", "stale_signal")
 			r.recordResult(ctx, decision)
+			r.finishDecision(ctx, pending)
 			continue
 		}
 		// A new signal replaces an entry that is still waiting for its price.
-		if err := r.checkWorking(ctx, true); err != nil {
+		// Resolving the old entry is not part of this bar's decision, so its
+		// gate capture is suspended meanwhile.
+		r.pending = nil
+		err := r.checkWorking(ctx, true)
+		r.pending = pending
+		if err != nil {
+			r.setIntent("error", "check_working: "+err.Error())
+			r.finishDecision(ctx, pending)
 			return err
 		}
-		err := r.act(ctx, sig, bar)
+		err = r.act(ctx, sig, bar)
 		if err != nil {
 			r.notify("error", err.Error())
+			r.setIntent("error", err.Error())
 		}
 		if r.working != nil {
 			// What follows (fill, cancel) is added to this bar's record later.
 			r.working.notes = append([]string(nil), r.outcomes...)
 		}
 		r.recordResult(ctx, decision)
+		r.finishDecision(ctx, pending)
 		if err != nil {
 			return err
 		}
@@ -371,7 +407,7 @@ func (r *Runner) ensureStrategy(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("version %s: %w", want.ID, err)
 	}
-	strat, _, err := def.WithData(r.cfg.Data).New(want.Params)
+	strat, resolved, err := def.WithData(r.dataRecorder()).New(want.Params)
 	if err != nil {
 		return fmt.Errorf("version %s: %w", want.ID, err)
 	}
@@ -390,15 +426,21 @@ func (r *Runner) ensureStrategy(ctx context.Context) error {
 		bars = bars[len(bars)-r.cfg.WarmupBars:]
 	}
 	r.lastBar = since
+	warmup := make([]any, 0, len(bars))
 	for _, bar := range bars {
+		r.dataRecorder().reset()
 		strat.OnBar(toStrategyBar(bar), nil) // prime indicators; signals are ignored
+		warmup = append(warmup, barCanonical(bar, r.dataRecorder().snapshot()))
 		r.lastBar = bar.OpenTime
 	}
 
+	reason := "start"
 	if r.strat != nil {
+		reason = "version_switch"
 		r.logf("%s: switched strategy version %s -> %s", r.dep.Name, r.version.ID, want.ID)
 	}
-	r.strat, r.version = strat, want
+	r.strat, r.version, r.resolvedParams = strat, want, resolved
+	r.recordSession(ctx, reason, want, resolved, bars, warmup)
 	// A script that failed on history is kept (it only holds) rather than
 	// retried on every poll: it will not run on live bars either. Activating a
 	// fixed version replaces it.
@@ -478,6 +520,7 @@ func (r *Runner) act(ctx context.Context, sig strategy.Signal, bar market.Bar) e
 		if r.pos != nil {
 			return r.close(ctx, tag, "signal")
 		}
+		r.setIntent("skipped", "exit_without_position")
 	case strategy.EnterLong, strategy.EnterShort:
 		side := broker.SideBuy
 		if sig.Action == strategy.EnterShort {
@@ -485,12 +528,14 @@ func (r *Runner) act(ctx context.Context, sig strategy.Signal, bar market.Bar) e
 		}
 		if r.pos != nil {
 			if r.pos.Side == side {
+				r.setIntent("skipped", "already_holding_same_side")
 				return nil
 			}
 			if err := r.close(ctx, tag, "signal"); err != nil {
 				return err
 			}
 			if r.pos != nil {
+				r.setIntent("skipped", "close_did_not_happen")
 				return nil // close did not happen (e.g. market closed); do not stack positions
 			}
 		}
@@ -534,46 +579,84 @@ func (r *Runner) clientOrderID(tag, action string) string {
 // open sends an entry. atMarket forces a market order whatever the deployment
 // says (the fallback after a limit entry was not filled).
 func (r *Runner) open(ctx context.Context, tag string, side broker.Side, stopDistance float64, reason string, atMarket bool) error {
+	if atMarket {
+		r.gateSection("open_fallback")
+	} else {
+		r.gateSection("open")
+	}
+	r.gateSet("side", string(side))
+	r.gateSet("stop_distance", canonFloat(stopDistance))
+	r.gateSet("at_market", atMarket)
+	r.gateSet("deployment_enabled", r.dep.Enabled)
 	if !r.dep.Enabled {
 		r.logf("%s: entry skipped (deployment disabled)", r.dep.Name)
 		r.note("skipped", "deployment disabled")
+		r.setIntent("skipped", "deployment_disabled")
 		return nil
 	}
-	if ok, why := r.guard.EntriesAllowed(ctx, r.dep.Broker); !ok {
+	// Paper trade count is gate evidence even on the paper broker, where
+	// liveAllowed does not consult it. Recording only: a read failure is
+	// recorded, never acted on.
+	if n, err := r.store.PaperTradeCount(ctx, r.version.ID, r.dep.Symbol); err != nil {
+		r.gateSet("paper_trades_error", err.Error())
+	} else {
+		r.gateSet("paper_trades", n)
+	}
+	ok, why := r.guard.EntriesAllowed(ctx, r.dep.Broker)
+	r.gateSet("guard_allowed", ok)
+	r.gateSet("guard_reason", why)
+	if !ok {
 		r.notify("skipped", "entry blocked: "+why)
+		r.setIntent("skipped", "entry_blocked_guard")
 		return nil
 	}
 	// An unresolved order on the account blocks new entries even after the
 	// kill switch is released. Exits never pass through here.
-	if blocked, why := r.entriesBlockedByUnresolved(ctx); blocked {
+	blocked, why := r.entriesBlockedByUnresolved(ctx)
+	r.gateSet("unresolved_blocked", blocked)
+	r.gateSet("unresolved_reason", why)
+	if blocked {
 		r.notify("skipped", why)
+		r.setIntent("skipped", "entry_blocked_unresolved")
 		return nil
 	}
 	if stopDistance <= 0 {
 		r.notify("skipped", "entry without a valid stop-loss was refused")
+		r.setIntent("skipped", "invalid_stop_loss")
 		return nil
 	}
+	r.gateSet("units", canonDecimal(r.dep.Units))
+	r.gateSet("hard_max_live_units", HardMaxLiveUnits)
 	if r.dep.Broker != paper.BrokerName && r.dep.Units.GreaterThan(decimal.NewFromInt(HardMaxLiveUnits)) {
 		r.notify("skipped", fmt.Sprintf("entry refused: %s units exceeds the hard cap of %d for real-money brokers",
 			r.dep.Units.String(), HardMaxLiveUnits))
+		r.setIntent("skipped", "hard_cap_exceeded")
 		return nil
 	}
 	if ok, why := r.liveAllowed(ctx); !ok {
 		r.notify("skipped", why)
+		r.setIntent("skipped", "live_not_allowed")
 		return nil
 	}
 
 	tick, err := r.quote(ctx)
 	if err != nil {
+		r.gateSet("quote_error", err.Error())
 		return err
 	}
+	r.gateSet("quote", quoteCanonical(tick))
 	if tick.Status != market.StatusOpen {
 		r.logf("%s: entry skipped (market %s)", r.dep.Name, tick.Status)
 		r.note("skipped", fmt.Sprintf("market %s", tick.Status))
+		r.setIntent("skipped", "market_not_open")
 		return nil
 	}
-	if spread := tick.Ask.Sub(tick.Bid); r.dep.MaxSpread.IsPositive() && spread.GreaterThan(r.dep.MaxSpread) {
+	spread := tick.Ask.Sub(tick.Bid)
+	r.gateSet("spread", canonDecimal(spread))
+	r.gateSet("max_spread", canonDecimal(r.dep.MaxSpread))
+	if r.dep.MaxSpread.IsPositive() && spread.GreaterThan(r.dep.MaxSpread) {
 		r.notify("skipped", fmt.Sprintf("spread %s is wider than the limit %s", spread.String(), r.dep.MaxSpread.String()))
+		r.setIntent("skipped", "spread_too_wide")
 		return nil
 	}
 	price := tick.Ask
@@ -589,11 +672,14 @@ func (r *Runner) open(ctx context.Context, tag string, side broker.Side, stopDis
 	}
 	created, err := r.store.CreateOrder(ctx, order)
 	if err != nil {
+		r.gateSet("create_order_error", err.Error())
 		return fmt.Errorf("record order: %w", err)
 	}
+	r.noteOrderIntent(order, created)
 	if !created {
 		r.logf("%s: order %s already exists, not sending again", r.dep.Name, order.ClientOrderID)
 		r.note("skipped", "this decision was already acted on")
+		r.setIntent("skipped", "already_acted")
 		return nil
 	}
 
@@ -601,8 +687,10 @@ func (r *Runner) open(ctx context.Context, tag string, side broker.Side, stopDis
 		var rej *risk.Rejection
 		if errors.As(err, &rej) {
 			r.notify("rejected", rej.Error())
+			r.setIntent("rejected", "risk_rejected: "+rej.Error())
 			return r.store.MarkOrderRejected(ctx, order.ClientOrderID, rej.Error())
 		}
+		r.gateSet("risk_error", err.Error())
 		_ = r.store.MarkOrderRejected(ctx, order.ClientOrderID, err.Error())
 		return err
 	}
@@ -618,15 +706,19 @@ func (r *Runner) open(ctx context.Context, tag string, side broker.Side, stopDis
 		})
 	})
 	if errors.Is(err, errPartialFill) {
+		r.setIntent("order_placed", "partial_fill")
 		return r.openPartial(ctx, order, fill, side, tick, stopDistance, reason, err)
 	}
 	if errors.Is(err, errUnresolved) {
+		r.setIntent("order_placed", "outcome_unknown")
 		return r.unresolved(ctx, order, fill.BrokerOrderID, err)
 	}
 	if err != nil {
 		r.notify("rejected", err.Error())
+		r.setIntent("rejected", "broker_rejected: "+err.Error())
 		return r.store.MarkOrderRejected(ctx, order.ClientOrderID, err.Error())
 	}
+	r.setIntent("order_placed", "filled")
 	if err := r.store.MarkOrderFilled(ctx, order, fill); err != nil {
 		return fmt.Errorf("record fill: %w", err)
 	}
@@ -675,13 +767,17 @@ func expectedFill(side broker.Side, tick market.Tick) decimal.Decimal {
 // cannot be read refuses too.
 func (r *Runner) liveAllowed(ctx context.Context) (bool, string) {
 	need := r.cfg.LiveMinPaperTrades
+	r.gateSet("live_min_paper_trades", need)
 	if r.dep.Broker == paper.BrokerName || need <= 0 {
+		r.gateSet("live_check", "not_applicable")
 		return true, ""
 	}
 	n, err := r.store.PaperTradeCount(ctx, r.version.ID, r.dep.Symbol)
 	if err != nil {
+		r.gateSet("live_check_error", err.Error())
 		return false, fmt.Sprintf("entry refused: paper trades of this version could not be counted (%v)", err)
 	}
+	r.gateSet("live_paper_trades", n)
 	if n < need {
 		return false, fmt.Sprintf("entry refused: version %s has %d closed paper trades on %s; %d are required before real-money trading",
 			r.version.ID, n, r.dep.Symbol, need)
@@ -692,13 +788,29 @@ func (r *Runner) liveAllowed(ctx context.Context) (bool, string) {
 func (r *Runner) checkRisk(ctx context.Context, price decimal.Decimal) error {
 	assets, err := r.broker.Assets(ctx)
 	if err != nil {
+		r.gateSet("assets_error", err.Error())
 		return fmt.Errorf("assets: %w", err)
 	}
 	now := r.now()
 	account, global, err := r.store.Exposure(ctx, r.dep.Broker, r.dep.AccountID, risk.TradingDayStart(now), risk.TradingWeekStart(now))
 	if err != nil {
+		r.gateSet("exposure_error", err.Error())
 		return fmt.Errorf("exposure: %w", err)
 	}
+	r.gateSet("risk", map[string]any{
+		"price":              canonDecimal(price),
+		"available_margin":   canonDecimal(assets.AvailableMargin),
+		"equity":             canonDecimal(assets.Equity),
+		"account_exposure":   exposureCanonical(account),
+		"global_exposure":    exposureCanonical(global),
+		"account_limits":     limitsCanonical(r.cfg.AccountLimits),
+		"global_limits":      limitsCanonical(r.cfg.GlobalLimits),
+		"leverage":           canonFloat(r.cfg.Leverage),
+		"margin_buffer":      canonFloat(r.cfg.MarginBuffer),
+		"trading_day_start":  canonTime(risk.TradingDayStart(now)),
+		"trading_week_start": canonTime(risk.TradingWeekStart(now)),
+		"risk_checked_at":    canonTime(now),
+	})
 	return risk.CheckOpen(risk.OpenRequest{
 		Symbol: r.dep.Symbol, Units: r.dep.Units.InexactFloat64(), Price: price.InexactFloat64(),
 		Leverage: r.cfg.Leverage, AvailableMarginJPY: assets.AvailableMargin.InexactFloat64(),
@@ -966,24 +1078,32 @@ func (r *Runner) unresolved(ctx context.Context, order Order, brokerOrderID stri
 // guard or the enabled flag.
 func (r *Runner) close(ctx context.Context, tag, reason string) error {
 	pos := r.pos
+	r.gateSection("close")
+	r.gateSet("reason", reason)
 	tick, err := r.quote(ctx)
 	if err != nil {
+		r.gateSet("quote_error", err.Error())
 		return err
 	}
+	r.gateSet("quote", quoteCanonical(tick))
 	if tick.Status != market.StatusOpen {
 		if r.pendingExit != reason { // log once, not on every retry
 			r.logf("%s: exit (%s) deferred, market %s; will retry", r.dep.Name, reason, tick.Status)
 		}
 		r.pendingExit = reason
+		r.setIntent("skipped", "market_closed_deferred")
 		return nil
 	}
 
 	stillOpen, err := r.cancelProtectiveStop(ctx)
 	if err != nil {
 		r.pendingExit = reason
+		r.gateSet("cancel_stop_error", err.Error())
 		return err
 	}
+	r.gateSet("position_still_open", stillOpen)
 	if !stillOpen {
+		r.setIntent("skipped", "position_already_closed")
 		return nil
 	}
 
@@ -1000,11 +1120,14 @@ func (r *Runner) close(ctx context.Context, tag, reason string) error {
 	}
 	created, err := r.store.CreateOrder(ctx, order)
 	if err != nil {
+		r.gateSet("create_order_error", err.Error())
 		return fmt.Errorf("record order: %w", err)
 	}
+	r.noteOrderIntent(order, created)
 	if !created {
 		r.logf("%s: order %s already exists, not sending again", r.dep.Name, order.ClientOrderID)
 		r.note("skipped", "this decision was already acted on")
+		r.setIntent("skipped", "already_acted")
 		return nil
 	}
 
@@ -1015,19 +1138,23 @@ func (r *Runner) close(ctx context.Context, tag, reason string) error {
 		})
 	})
 	if errors.Is(err, errPartialFill) {
+		r.setIntent("order_placed", "partial_fill")
 		return r.closePartial(ctx, pos, order, fill, tick, reason, err)
 	}
 	if errors.Is(err, errUnresolved) {
 		// Do not keep retrying: if this close did execute, another close order
 		// would act on a position that no longer exists.
 		r.pendingExit = ""
+		r.setIntent("order_placed", "outcome_unknown")
 		return r.unresolved(ctx, order, fill.BrokerOrderID, err)
 	}
 	if err != nil {
 		_ = r.store.MarkOrderRejected(ctx, order.ClientOrderID, err.Error())
 		r.pendingExit = reason
+		r.setIntent("rejected", "broker_rejected: "+err.Error())
 		return fmt.Errorf("close position: %w", err)
 	}
+	r.setIntent("order_placed", "filled")
 	if err := r.store.MarkOrderFilled(ctx, order, fill); err != nil {
 		return fmt.Errorf("record fill: %w", err)
 	}

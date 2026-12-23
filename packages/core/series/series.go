@@ -94,12 +94,19 @@ const loadTimeout = 10 * time.Second
 
 // At implements strategy.Data.
 func (c *Cache) At(name string, t time.Time) (float64, bool) {
+	v, _, ok := c.AtPoint(name, t)
+	return v, ok
+}
+
+// AtPoint is At plus the time the returned value became public
+// (strategy.DataPoint), for replay recording.
+func (c *Cache) AtPoint(name string, t time.Time) (float64, time.Time, bool) {
 	points := c.points(name)
 	i := sort.Search(len(points), func(i int) bool { return points[i].Time.After(t) })
 	if i == 0 {
-		return 0, false
+		return 0, time.Time{}, false
 	}
-	return points[i-1].Value, true
+	return points[i-1].Value, points[i-1].Time, true
 }
 
 func (c *Cache) points(name string) []Point {

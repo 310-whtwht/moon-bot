@@ -31,3 +31,10 @@ func (d Definition) WithData(data Data) Definition {
 	}
 	return d
 }
+
+// DataPoint is optionally implemented by Data sources that can also say
+// when the returned value became public. Replay recording uses it to store
+// the publication time beside each answer; strategies never see it.
+type DataPoint interface {
+	AtPoint(name string, t time.Time) (value float64, availableAt time.Time, ok bool)
+}
