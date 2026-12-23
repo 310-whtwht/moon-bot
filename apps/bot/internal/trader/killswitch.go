@@ -2,7 +2,6 @@ package trader
 
 import (
 	"context"
-	"fmt"
 	"time"
 )
 
@@ -56,27 +55,19 @@ func (g SwitchGuard) EntriesAllowed(ctx context.Context, brokerName string) (boo
 }
 
 // entriesAllowedDetail is EntriesAllowed plus the input it decided from.
+// Fetching (including the environment short-circuit, which never reads
+// the store) stays here; the verdict is decideGuard.
 func (g SwitchGuard) entriesAllowedDetail(ctx context.Context, brokerName string) (bool, string, guardInput) {
 	in := guardInput{EnvActive: g.EnvActive}
-	if g.EnvActive {
-		return false, "kill switch (KILL_SWITCH environment variable)", in
-	}
-	switches, err := g.Store.KillSwitches(ctx)
-	in.SwitchesRead = true
-	if err != nil {
-		in.ReadErr = err
-		// Fail closed: not knowing the switch state must not allow trading.
-		return false, fmt.Sprintf("kill switch state unknown: %v", err), in
-	}
-	in.Switches = switches
-	for _, k := range switches {
-		if k.covers(brokerName) {
-			reason := k.Reason
-			if reason == "" {
-				reason = "no reason given"
-			}
-			return false, fmt.Sprintf("kill switch %s (%s)", k.Scope, reason), in
+	if !g.EnvActive {
+		switches, err := g.Store.KillSwitches(ctx)
+		in.SwitchesRead = true
+		if err != nil {
+			in.ReadErr = err
+		} else {
+			in.Switches = switches
 		}
 	}
-	return true, "", in
+	allowed, reason := decideGuard(in, brokerName)
+	return allowed, reason, in
 }
