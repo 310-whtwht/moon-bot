@@ -98,6 +98,16 @@ func (m *Manager) sync(ctx context.Context) ([]*Runner, error) {
 	seen := map[string]bool{}
 	for _, d := range deployments {
 		seen[d.ID] = true
+		if !ProbeConfigOK(d) {
+			// A probe outside its pre-registered conditions (Paper,
+			// USD/JPY 5m, 100 units, market entry) must not enter: it
+			// would not measure the strategy's execution. Entries are
+			// forced off; an open position's exit is still managed.
+			if d.Enabled {
+				m.Logf("%s: execution probe outside pre-registered conditions, entries forced off", d.Name)
+			}
+			d.Enabled = false
+		}
 		if r, ok := m.runners[d.ID]; ok {
 			r.SetDeployment(d)
 			continue

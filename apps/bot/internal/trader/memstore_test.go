@@ -222,6 +222,16 @@ func (s *memStore) ClosePosition(_ context.Context, id string, c Closing) error 
 	return nil
 }
 
+// isProbeDeployment mirrors the purpose-column exclusion in MySQLStore.
+func (s *memStore) isProbeDeployment(deploymentID string) bool {
+	for _, d := range s.deployments {
+		if d.ID == deploymentID {
+			return d.Purpose == PurposeExecutionProbe
+		}
+	}
+	return false
+}
+
 func (s *memStore) PaperTradeCount(_ context.Context, versionID, symbol string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -230,7 +240,7 @@ func (s *memStore) PaperTradeCount(_ context.Context, versionID, symbol string) 
 	}
 	n := 0
 	for _, p := range s.positions {
-		if p.Closed && p.Broker == "paper" && p.StrategyVersionID == versionID && p.Symbol == symbol {
+		if p.Closed && p.Broker == "paper" && p.StrategyVersionID == versionID && p.Symbol == symbol && !s.isProbeDeployment(p.DeploymentID) {
 			n++
 		}
 	}
@@ -346,7 +356,7 @@ func (o *memOps) ClosedSummary(_ context.Context, from, to time.Time) (int, floa
 	var n int
 	var pnl float64
 	for _, p := range o.store.positions {
-		if p.Closed && !p.ClosedAt.Before(from) && p.ClosedAt.Before(to) {
+		if p.Closed && !p.ClosedAt.Before(from) && p.ClosedAt.Before(to) && !o.store.isProbeDeployment(p.DeploymentID) {
 			n++
 			pnl += p.RealizedPnL.InexactFloat64()
 		}

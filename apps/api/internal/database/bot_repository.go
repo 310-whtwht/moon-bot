@@ -108,6 +108,7 @@ type Deployment struct {
 	Timeframe     string  `json:"timeframe"`
 	Units         float64 `json:"units"`
 	Enabled       bool    `json:"enabled"`
+	Purpose       string  `json:"purpose"`
 	// How entries are sent: see migration 016.
 	EntryOrder       string   `json:"entry_order"`
 	LimitWaitSeconds int      `json:"limit_wait_seconds"`
@@ -119,7 +120,7 @@ func (r *BotRepository) Deployments(ctx context.Context) ([]Deployment, error) {
 	rows, err := r.db.QueryContext(ctx, `
 SELECT d.id, d.name, d.strategy_id, p.name,
   (SELECT v.version FROM strategy_versions v WHERE v.package_id = d.strategy_id AND v.is_active = TRUE ORDER BY v.created_at DESC LIMIT 1),
-  d.broker, d.account_id, d.symbol, d.timeframe, d.units, d.enabled,
+  d.broker, d.account_id, d.symbol, d.timeframe, d.units, d.enabled, d.purpose,
   d.entry_order, d.limit_wait_seconds, d.limit_fallback, d.max_spread
 FROM deployments d JOIN strategy_packages p ON p.id = d.strategy_id
 ORDER BY d.created_at, d.id`)
@@ -132,7 +133,7 @@ ORDER BY d.created_at, d.id`)
 	for rows.Next() {
 		var d Deployment
 		if err := rows.Scan(&d.ID, &d.Name, &d.StrategyID, &d.StrategyName, &d.ActiveVersion,
-			&d.Broker, &d.AccountID, &d.Symbol, &d.Timeframe, &d.Units, &d.Enabled,
+			&d.Broker, &d.AccountID, &d.Symbol, &d.Timeframe, &d.Units, &d.Enabled, &d.Purpose,
 			&d.EntryOrder, &d.LimitWaitSeconds, &d.LimitFallback, &d.MaxSpread); err != nil {
 			return nil, err
 		}
@@ -191,7 +192,10 @@ FROM positions WHERE status = ? ORDER BY `+order+` LIMIT ?`, status, limit)
 // RealizedPnL sums the net realised P&L and counts positions closed since `since`.
 func (r *BotRepository) RealizedPnL(ctx context.Context, since time.Time) (pnl float64, closed int, err error) {
 	err = r.db.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(realized_pnl), 0), COUNT(*) FROM positions WHERE status = 'closed' AND closed_at >= ?`,
+		`SELECT COALESCE(SUM(p.realized_pnl), 0), COUNT(*) FROM positions p
+LEFT JOIN deployments d ON d.id = p.deployment_id
+WHERE p.status = 'closed' AND p.closed_at >= ?
+  AND COALESCE(d.purpose, 'strategy') <> 'execution_probe'`,
 		since.UTC()).Scan(&pnl, &closed)
 	return pnl, closed, err
 }
@@ -322,7 +326,9 @@ type NewDeployment struct {
 	Symbol     string
 	Timeframe  string
 	Units      float64
-	Entry      EntrySettings
+	// Purpose is "strategy" (default) or "execution_probe" (migration 023).
+	Purpose string
+	Entry   EntrySettings
 }
 
 // EntrySettings is how a deployment sends its entries (migration 016).
@@ -348,14 +354,21 @@ func (r *BotRepository) StrategyExists(ctx context.Context, id string) (bool, er
 	return n > 0, err
 }
 
+func purposeOrStrategy(purpose string) string {
+	if purpose == "execution_probe" {
+		return purpose
+	}
+	return "strategy"
+}
+
 // CreateDeployment adds a disabled deployment and returns its ID.
 func (r *BotRepository) CreateDeployment(ctx context.Context, d NewDeployment) (string, error) {
 	id := uuid.NewString()
 	_, err := r.db.ExecContext(ctx, `
-INSERT INTO deployments (id, name, strategy_id, broker, account_id, symbol, timeframe, units, enabled,
+INSERT INTO deployments (id, name, strategy_id, broker, account_id, symbol, timeframe, units, enabled, purpose,
   entry_order, limit_wait_seconds, limit_fallback, max_spread)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, ?, ?)`,
-		id, d.Name, d.StrategyID, d.Broker, d.AccountID, d.Symbol, d.Timeframe, d.Units,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, ?, ?, ?)`,
+		id, d.Name, d.StrategyID, d.Broker, d.AccountID, d.Symbol, d.Timeframe, d.Units, purposeOrStrategy(d.Purpose),
 		d.Entry.Order, d.Entry.WaitSeconds, d.Entry.Fallback, d.Entry.MaxSpread)
 	return id, err
 }

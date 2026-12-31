@@ -173,6 +173,7 @@ func (h *BotHandler) CreateDeployment(c *gin.Context) {
 		Symbol     string  `json:"symbol"`
 		Timeframe  string  `json:"timeframe"`
 		Units      float64 `json:"units"`
+		Purpose    string  `json:"purpose"`
 		entryRequest
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -214,9 +215,13 @@ func (h *BotHandler) CreateDeployment(c *gin.Context) {
 		return
 	}
 
+	if req.Purpose != "" && req.Purpose != "strategy" && req.Purpose != "execution_probe" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "purpose は strategy か execution_probe で指定してください"})
+		return
+	}
 	id, err := h.repo.CreateDeployment(ctx, database.NewDeployment{
 		Name: req.Name, StrategyID: req.StrategyID, Broker: "paper", AccountID: "default",
-		Symbol: req.Symbol, Timeframe: req.Timeframe, Units: req.Units, Entry: entry,
+		Symbol: req.Symbol, Timeframe: req.Timeframe, Units: req.Units, Purpose: req.Purpose, Entry: entry,
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "割り当てを作成できませんでした"})
