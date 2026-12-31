@@ -5,6 +5,9 @@
 #   - 日本の祝日と銀行の休業日（12/31・1/2・1/3）… 仲値の公示がない
 #   - 米国の雇用統計・CPI・FOMC がある取引日 … 発表待ちで、仲値のあとの戻りが起きにくい
 #   skip 0 にすると見送りをやめる（比べるため）
+# day_mode 0: ゴトー日だけ売買する（既定、検証済み戦略）
+# day_mode 1: ゴトー日以外の平日だけ売買する（執行測定用プローブ、案B。
+#   執行条件は day_mode 0 と同一で、損益は戦略実績に入れない）
 #
 # SKIP_DAYS は research/events/skip_days.py で作る。予定表（us_jp_events.csv）を足したら作り直す。
 # 2027年より先の日付は入っていないので、それまでに更新すること。
@@ -15,6 +18,7 @@ PARAMS = {
     "atr_period": 14,
     "stop_atr": 3.0,
     "skip": 1,
+    "day_mode": 0,
 }
 
 # 2023〜2027年、232日（research/events/skip_days.py で作成）
@@ -86,9 +90,10 @@ def on_bar(bar, pos):
     skipped = p.skip == 1 and SKIP.get(today, False)
     gotobi = is_gotobi(bar)
     explain(("ゴトー日" if gotobi else "通常日") + ("（見送る日）" if skipped else ""))
+    target_day = gotobi if p.day_mode == 0 else (bar.weekday <= 4 and not gotobi)
 
     if pos != None and closes_at == p.exit_min:
         return exit(reason="仲値後の時間切れ")
-    if pos == None and closes_at == p.fix_min and gotobi and not skipped:
-        return sell(stop=bar.close + p.stop_atr * a, reason="仲値後の売り")
+    if pos == None and closes_at == p.fix_min and target_day and not skipped:
+        return sell(stop=bar.close + p.stop_atr * a, reason="仲値後の売り" if p.day_mode == 0 else "執行測定（仲値後の売り）")
     return hold()

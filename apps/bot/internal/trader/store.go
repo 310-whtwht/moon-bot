@@ -27,6 +27,10 @@ type Deployment struct {
 	Timeframe  market.Timeframe
 	Units      decimal.Decimal
 	Enabled    bool
+	// Purpose is PurposeStrategy (default) or PurposeExecutionProbe.
+	// A probe deployment measures execution only; its trades are not
+	// strategy performance. See probe.go.
+	Purpose string
 
 	// EntryOrder is how entries are sent: EntryMarket (default) or EntryLimit.
 	EntryOrder string
@@ -37,6 +41,11 @@ type Deployment struct {
 	// MaxSpread skips entries while ASK - BID is wider than this; zero means no limit.
 	MaxSpread decimal.Decimal
 }
+
+const (
+	PurposeStrategy       = "strategy"
+	PurposeExecutionProbe = "execution_probe"
+)
 
 const (
 	EntryMarket = "market"

@@ -27,7 +27,7 @@ var _ Store = (*MySQLStore)(nil)
 
 func (s *MySQLStore) Deployments(ctx context.Context) ([]Deployment, error) {
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, name, strategy_id, broker, account_id, symbol, timeframe, units, enabled,
+		`SELECT id, name, strategy_id, broker, account_id, symbol, timeframe, units, enabled, purpose,
   entry_order, limit_wait_seconds, limit_fallback, max_spread
 FROM deployments ORDER BY id`)
 	if err != nil {
@@ -41,7 +41,7 @@ FROM deployments ORDER BY id`)
 		var tf string
 		var waitSeconds int
 		var maxSpread decimal.NullDecimal
-		if err := rows.Scan(&d.ID, &d.Name, &d.StrategyID, &d.Broker, &d.AccountID, &d.Symbol, &tf, &d.Units, &d.Enabled,
+		if err := rows.Scan(&d.ID, &d.Name, &d.StrategyID, &d.Broker, &d.AccountID, &d.Symbol, &tf, &d.Units, &d.Enabled, &d.Purpose,
 			&d.EntryOrder, &waitSeconds, &d.LimitFallback, &maxSpread); err != nil {
 			return nil, err
 		}
@@ -396,8 +396,10 @@ WHERE id = ? AND status = 'open'`,
 func (s *MySQLStore) PaperTradeCount(ctx context.Context, strategyVersionID, symbol string) (int, error) {
 	var n int
 	err := s.DB.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM positions
-WHERE broker = 'paper' AND status = 'closed' AND strategy_version_id = ? AND symbol = ?`,
+SELECT COUNT(*) FROM positions p
+LEFT JOIN deployments d ON d.id = p.deployment_id
+WHERE p.broker = 'paper' AND p.status = 'closed' AND p.strategy_version_id = ? AND p.symbol = ?
+  AND COALESCE(d.purpose, 'strategy') <> 'execution_probe'`,
 		strategyVersionID, symbol).Scan(&n)
 	return n, err
 }
@@ -500,7 +502,10 @@ func (s *MySQLStore) ClosedSummary(ctx context.Context, from, to time.Time) (int
 	var closed int
 	var pnl float64
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT COUNT(*), COALESCE(SUM(realized_pnl), 0) FROM positions WHERE status = 'closed' AND closed_at >= ? AND closed_at < ?`,
+		`SELECT COUNT(*), COALESCE(SUM(p.realized_pnl), 0) FROM positions p
+LEFT JOIN deployments d ON d.id = p.deployment_id
+WHERE p.status = 'closed' AND p.closed_at >= ? AND p.closed_at < ?
+  AND COALESCE(d.purpose, 'strategy') <> 'execution_probe'`,
 		from.UTC(), to.UTC()).Scan(&closed, &pnl)
 	return closed, pnl, err
 }
