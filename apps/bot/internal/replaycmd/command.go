@@ -236,6 +236,21 @@ func printReport(out io.Writer, deploymentID string, from, to time.Time, report 
 			o.Decision.BarTime.UTC().Format("2006-01-02 15:04:05"),
 			shortID(o.Decision.SessionID), o.Class, detail)
 	}
+	// Evidence periods (R3d): which days count as evidence for the
+	// live gate. Detection time is this replay run; classification
+	// records are not read here, so a mismatch shows as unclassified
+	// until the owner records its classification.
+	now := time.Now().UTC()
+	days := trader.EvidenceDaysFromReport(report, now, now)
+	summary := trader.SummarizeEvidence(days)
+	for _, d := range days {
+		fmt.Fprintf(out, "evidence %s %s count_trades=%t freeze_stage=%t freeze_size=%t\n",
+			d.Date.Format("2006-01-02"), d.Status, d.CountTrades,
+			d.FreezeStageTransition, d.FreezeSizeIncrease)
+	}
+	fmt.Fprintf(out, "evidence_counts verified_days=%d unverified_days=%d mismatch_days=%d stage_transition_ready=%t size_increase_frozen=%t\n",
+		summary.VerifiedDays, summary.UnverifiedDays, summary.MismatchDays,
+		summary.StageTransitionReady, summary.SizeIncreaseFrozen)
 	if report.OK() {
 		fmt.Fprintln(out, "result: OK (every counted decision reproduced)")
 	} else {

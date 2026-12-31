@@ -42,7 +42,7 @@ func TestPrintReport(t *testing.T) {
 			trader.ReplayMatch: 1,
 		},
 		Outcomes: []trader.ReplayOutcome{
-			{Counted: true, Class: trader.ReplayMatch, Matched: true},
+			{Counted: true, Class: trader.ReplayMatch, Matched: true, GateChecked: true, GateClass: trader.ReplayMatch, Decision: trader.DecisionRecord{BarTime: barTime}},
 			{
 				Decision: trader.DecisionRecord{BarTime: barTime, SessionID: "12345678-aaaa"},
 				Counted:  true,
@@ -62,6 +62,8 @@ func TestPrintReport(t *testing.T) {
 	assert.Contains(t, s, "gate_match")
 	assert.Contains(t, s, "replay_counts decisions=2 matched=1 mismatched=1 input_missing=1 gate_decisions=1 gate_matched=1 gate_mismatched=0 gate_input_missing=0")
 	assert.Contains(t, s, "result: MISMATCH")
+	assert.Contains(t, s, "evidence 2026-12-19 unverified count_trades=false freeze_stage=true freeze_size=false")
+	assert.Contains(t, s, "evidence_counts verified_days=0 unverified_days=1 mismatch_days=0 stage_transition_ready=false size_increase_frozen=false")
 	assert.NotContains(t, s, "priming, not printed")
 	assert.True(t, strings.HasSuffix(s, "\n"))
 }
